@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use bytes::Bytes;
 use iroh::{Endpoint, SecretKey};
 use miki::{
-    config::{Config, Peer},
+    config::{Config, ConnectMode, Peer},
     transport::{self, Packet},
     wire,
 };
@@ -91,6 +91,7 @@ fn peer(endpoint: &Endpoint, allowed_ips: &[&str]) -> Peer {
         name: "remote".into(),
         endpoint_id: endpoint.id(),
         allowed_ips: allowed_ips.iter().map(|s| s.parse().unwrap()).collect(),
+        connect: ConnectMode::default(),
         relay_url: None,
         direct_addresses: endpoint
             .bound_sockets()
@@ -124,6 +125,77 @@ async fn deliver(tx: &mpsc::Sender<Packet>, rx: &mut mpsc::Receiver<Packet>, pac
     })
     .await
     .expect("packet did not reach the other Iroh endpoint");
+}
+
+#[tokio::test]
+async fn active_connects_to_passive_in_both_id_orders_and_reconnects() {
+    let mut keys = [
+        SecretKey::from_bytes(&[6; 32]),
+        SecretKey::from_bytes(&[7; 32]),
+    ];
+    keys.sort_by_key(SecretKey::public);
+    for passive_index in 0..2 {
+        let passive = endpoint(keys[passive_index].clone()).await;
+        let active_key = keys[1 - passive_index].clone();
+        let mut active = endpoint(active_key.clone()).await;
+        let mut passive_peer = peer(&active, &["10.42.0.2/32"]);
+        passive_peer.connect = ConnectMode::Passive;
+        let mut active_peer = peer(&passive, &["10.42.0.1/32"]);
+        active_peer.connect = ConnectMode::Active;
+        let (p_tx, p_out) = mpsc::channel(16);
+        let (p_in, mut p_rx) = mpsc::channel(16);
+        let (mtu_tx, mut mtu_rx) = watch::channel(1280);
+        let passive_task = tokio::spawn(transport::run(
+            passive.clone(),
+            vec![passive_peer],
+            9000,
+            p_out,
+            p_in,
+            Some(mtu_tx),
+        ));
+
+        // Even outbound traffic must not make a passive peer dial.
+        let request = ipv4([10, 42, 0, 1], [10, 42, 0, 2], 1280);
+        p_tx.send((0, request.clone())).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(300), active.accept())
+                .await
+                .is_err(),
+            "passive endpoint initiated a connection"
+        );
+
+        // Restart the active endpoint with the same identity and a fresh address.
+        // The passive transport keeps running with its original address hints.
+        for session in 0..2 {
+            if session == 1 {
+                active = endpoint(active_key.clone()).await;
+            }
+            let (a_tx, a_out) = mpsc::channel(16);
+            let (a_in, mut a_rx) = mpsc::channel(16);
+            let active_task = tokio::spawn(transport::run(
+                active.clone(),
+                vec![active_peer.clone()],
+                9000,
+                a_out,
+                a_in,
+                None,
+            ));
+            wait_mtu(&mut mtu_rx, |mtu| mtu > 1280).await;
+            let response = ipv4([10, 42, 0, 2], [10, 42, 0, 1], 1280);
+            deliver(&a_tx, &mut p_rx, &response).await;
+            deliver(&p_tx, &mut a_rx, &request).await;
+
+            drop(a_tx);
+            active_task.await.unwrap().unwrap();
+            active.close().await;
+            wait_mtu(&mut mtu_rx, |mtu| mtu == 1280).await;
+            while p_rx.try_recv().is_ok() {}
+        }
+
+        drop(p_tx);
+        passive_task.await.unwrap().unwrap();
+        passive.close().await;
+    }
 }
 
 #[tokio::test]

@@ -18,6 +18,7 @@ manage_routes = true
 name = "bob"
 endpoint_id = "REPLACE_WITH_BOBS_ENDPOINT_ID"
 allowed_ips = ["10.42.0.2/32", "fd42::2/128"]
+# connect = "auto" # or "passive" here and "active" on Bob to let Bob initiate
 # Optional hints; otherwise use Iroh's public address lookup:
 # direct_addresses = ["192.0.2.2:4433"]
 # relay_url = "https://your-relay.example"

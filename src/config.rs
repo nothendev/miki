@@ -72,9 +72,23 @@ pub struct Peer {
     pub name: String,
     pub endpoint_id: EndpointId,
     pub allowed_ips: Vec<IpNet>,
+    #[serde(default)]
+    pub connect: ConnectMode,
     pub relay_url: Option<RelayUrl>,
     #[serde(default)]
     pub direct_addresses: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectMode {
+    /// The lower endpoint ID initiates connections.
+    #[default]
+    Auto,
+    /// Initiate and retry connections regardless of endpoint ID order.
+    Active,
+    /// Accept connections without initiating them.
+    Passive,
 }
 
 fn default_name() -> String {
@@ -283,10 +297,34 @@ mod tests {
                 name: "b".into(),
                 endpoint_id: iroh::SecretKey::from_bytes(&[1; 32]).public(),
                 allowed_ips: vec!["10.42.0.2/32".parse().unwrap()],
+                connect: ConnectMode::default(),
                 relay_url: None,
                 direct_addresses: vec![],
             }],
         }
+    }
+
+    #[test]
+    fn peer_connection_modes_default_round_trip_and_reject_unknown_values() {
+        let text = format!(
+            "name = 'phone'\nendpoint_id = '{}'\nallowed_ips = ['10.42.0.2/32']\n",
+            iroh::SecretKey::from_bytes(&[1; 32]).public()
+        );
+        assert_eq!(
+            toml::from_str::<Peer>(&text).unwrap().connect,
+            ConnectMode::Auto
+        );
+        for (value, mode) in [
+            ("auto", ConnectMode::Auto),
+            ("active", ConnectMode::Active),
+            ("passive", ConnectMode::Passive),
+        ] {
+            let peer: Peer = toml::from_str(&format!("{text}connect = '{value}'\n")).unwrap();
+            assert_eq!(peer.connect, mode);
+            let serialized = toml::to_string(&peer).unwrap();
+            assert_eq!(toml::from_str::<Peer>(&serialized).unwrap().connect, mode);
+        }
+        assert!(toml::from_str::<Peer>(&format!("{text}connect = 'pasive'\n")).is_err());
     }
 
     #[test]

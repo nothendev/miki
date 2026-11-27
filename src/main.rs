@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
             };
             config.validate()?;
             let mut text = toml::to_string_pretty(&config)?;
-            text.push_str("\n# Add one section per remote peer; exchange public endpoint IDs, never secret keys.\n# [[peers]]\n# name = \"other\"\n# endpoint_id = \"REPLACE_WITH_OTHER_NODES_ID\"\n# allowed_ips = [\"10.42.0.2/32\"]\n# direct_addresses = [\"192.0.2.2:4433\"] # optional; Iroh can discover peers\n");
+            text.push_str("\n# Add one section per remote peer; exchange public endpoint IDs, never secret keys.\n# [[peers]]\n# name = \"other\"\n# endpoint_id = \"REPLACE_WITH_OTHER_NODES_ID\"\n# allowed_ips = [\"10.42.0.2/32\"]\n# connect = \"auto\" # active initiates; passive only accepts\n# direct_addresses = [\"192.0.2.2:4433\"] # optional; Iroh can discover peers\n");
             let key = identity::generate(&key_path)?;
             let mut file = identity::create_new_file(&cli.config)?;
             file.write_all(text.as_bytes())

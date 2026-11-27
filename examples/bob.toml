@@ -12,3 +12,4 @@ manage_routes = true
 name = "alice"
 endpoint_id = "REPLACE_WITH_ALICES_ENDPOINT_ID"
 allowed_ips = ["10.42.0.1/32", "fd42::1/128"]
+# connect = "auto" # or "active" here and "passive" on Alice to initiate from Bob

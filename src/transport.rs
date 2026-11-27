@@ -18,7 +18,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{Config, Peer, Relay},
+    config::{Config, ConnectMode, Peer, Relay},
     mtu::{self, PeerMtu},
     routing::Routes,
     wire::{self, Reassembler},
@@ -72,7 +72,7 @@ enum Event {
 }
 
 /// Owns all connections. Only authenticated configured identities get a packet reader.
-/// The lower endpoint ID dials, so simultaneous startup cannot cause connection churn.
+/// In auto mode the lower endpoint ID dials; active and passive override that choice.
 pub async fn run(
     endpoint: Endpoint,
     peers: Vec<Peer>,
@@ -98,7 +98,12 @@ pub async fn run(
     mtu_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     for peer in &peers {
-        if local < peer.endpoint_id {
+        let initiate = match peer.connect {
+            ConnectMode::Auto => local < peer.endpoint_id,
+            ConnectMode::Active => true,
+            ConnectMode::Passive => false,
+        };
+        if initiate {
             let ep = endpoint.clone();
             let peer = peer.clone();
             let events = events_tx.clone();
