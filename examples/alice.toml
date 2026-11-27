@@ -1,0 +1,23 @@
+# Generate alice.key with: miki keygen --out examples/alice.key
+# Replace endpoint_id with the output of Bob's keygen command.
+secret_key_file = "alice.key"
+relay.mode = "default"
+
+[interface]
+name = "miki0"
+addresses = ["10.42.0.1/32", "fd42::1/128"]
+mtu = 1500 # upper limit when dynamic_mtu is enabled
+dynamic_mtu = true
+manage_routes = true
+
+[transport]
+# Optional fixed UDP port, useful for direct-only connections:
+# bind = "0.0.0.0:4433"
+
+[[peers]]
+name = "bob"
+endpoint_id = "REPLACE_WITH_BOBS_ENDPOINT_ID"
+allowed_ips = ["10.42.0.2/32", "fd42::2/128"]
+# Optional hints; otherwise use Iroh's public address lookup:
+# direct_addresses = ["192.0.2.2:4433"]
+# relay_url = "https://your-relay.example"

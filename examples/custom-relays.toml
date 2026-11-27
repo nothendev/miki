@@ -1,0 +1,21 @@
+secret_key_file = "miki.key"
+
+# Root keys belong before [interface] and the other named tables.
+relay.mode = "custom"
+relay.default_token = "tokenforallbydefault"
+
+[[relays]]
+url = "relay1.lol" # shorthand for https://relay1.lol/
+# No token here: uses relay.default_token.
+
+[[relays]]
+url = "https://relay2.lol:8443"
+token = "tokenforrelay2" # overrides relay.default_token for this relay
+
+[interface]
+name = "miki0"
+addresses = ["10.42.0.1/32", "fd42::1/128"]
+mtu = 1500
+dynamic_mtu = true
+
+# Add [[peers]] with the other node's public endpoint_id and allowed_ips.

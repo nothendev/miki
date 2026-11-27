@@ -1,0 +1,14 @@
+secret_key_file = "bob.key"
+relay.mode = "default"
+
+[interface]
+name = "miki0"
+addresses = ["10.42.0.2/32", "fd42::2/128"]
+mtu = 1500
+dynamic_mtu = true
+manage_routes = true
+
+[[peers]]
+name = "alice"
+endpoint_id = "REPLACE_WITH_ALICES_ENDPOINT_ID"
+allowed_ips = ["10.42.0.1/32", "fd42::1/128"]
