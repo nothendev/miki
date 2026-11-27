@@ -8,14 +8,90 @@ punching and relay fallback. The network interface, peer configuration, and sour
 address checks follow a WireGuard-like model. Encryption and peer identity come
 from Iroh; there is no WireGuard protocol or WireGuard dependency.
 
-Supported platforms: Linux (`/dev/net/tun` and `iproute2`) and Windows x86-64
-(Wintun). Running the tunnel requires root or `CAP_NET_ADMIN` on Linux, or an
+Supported platforms: Linux (`/dev/net/tun` and `iproute2`), Windows x86-64
+(Wintun), and Android 8.0+ (arm64 and x86-64, using Android's VPN permission).
+Running the tunnel requires root or `CAP_NET_ADMIN` on Linux, or an
 elevated Administrator terminal on Windows. Configuration and identity commands
 run without privileges. Requires Rust 1.91 or later.
 
 ```sh
 cargo build --release
 ```
+
+## Android app
+
+The native Android app in [`android/`](android/) reuses the Rust/Iroh engine via
+JNI. It includes a form editor and raw TOML editor, document import, configuration validation,
+a device identity with a copyable public endpoint ID, and connect/disconnect
+controls with an ongoing notification. No root access is needed.
+
+Build prerequisites: Rust 1.91+, Python 3, JDK 17+ (JDK 21 recommended), Android
+SDK platform 36, Build Tools 36.0.0, and NDK r28 or later. Install the Rust targets
+and point the build at your SDK:
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+export ANDROID_HOME="$HOME/Android/Sdk"
+# Optional: select an installed NDK instead of the highest installed version.
+# export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+python3 scripts/build-android.py
+adb install -r target/miki-android-debug.apk
+```
+
+The script builds both native ABIs, assembles a debug-signed APK, and runs Android
+lint. The APK is `target/miki-android-debug.apk`. You can also open `android/` in
+Android Studio or run `cd android && ./gradlew :app:assembleDebug :app:lintDebug`;
+Gradle builds and packages the native libraries automatically. The checked-in
+wrapper uses Gradle 9.6.0 and Android Gradle Plugin 9.5.2. Native libraries and APK
+packaging support 16 KiB memory pages. A release build needs your own signing
+configuration before distribution.
+
+1. Open miki and copy this phone's public endpoint ID. A fresh private identity
+   is generated in app-private storage; it is excluded from backups.
+2. Tap **Edit configuration**. The **Form** tab edits device addresses, MTU,
+   transport binding, peers, connection modes, and custom relay servers/tokens.
+   You can add or remove peers and relays. The **Raw TOML** tab keeps the full
+   configuration accessible, with independent vertical/horizontal scrolling and
+   a viewport that resizes for the keyboard. Switching modes carries your edits
+   across; unedited TOML settings and comments are preserved. Unsaved drafts and
+   cursor/scroll positions survive rotation in memory, outside Android backups
+   and saved-state bundles. Closing or replacing an unsaved draft asks before
+   discarding it. Set unique interface addresses, for example `10.42.0.3/32` and
+   `fd42::3/128`. Add your desktop's public ID and its allowed IP prefixes as a
+   `[[peers]]` section, or import a desktop TOML file and edit it. For a mobile
+   node, `connect = "active"` is useful so the phone initiates the connection.
+3. On the desktop, add the phone's public ID as a peer with
+   `allowed_ips = ["10.42.0.3/32", "fd42::3/128"]`. Start the desktop tunnel.
+4. Tap **Save & validate** to return to the connection screen, then **Connect**,
+   and accept Android's VPN prompt.
+   **Tunnel running** means the local interface and Iroh endpoint are ready;
+   remote peers still need matching configuration and reachability. Disconnect
+   from the app, notification, or Android's VPN settings.
+
+Android always uses its own device identity, ignoring imported `secret_key_file`
+paths. Exchange the phone's public ID even when importing an existing profile.
+Clearing app data or uninstalling deletes the identity and configuration.
+
+The Android app currently supports split tunnels: `manage_routes = true` is
+required, and default routes (`0.0.0.0/0`, `::/0`) are rejected. Android installs
+the peers' `allowed_ips` routes and uses a fixed `interface.mtu`; `dynamic_mtu`
+is ignored because changing it requires replacing the VPN interface. Miki's
+existing packet fragmentation still handles smaller transport datagrams.
+The miki app is excluded from its own VPN so Iroh's UDP, relay, DNS, and future
+sockets continue to use the underlying network, as described by
+[`VpnService.Builder.addDisallowedApplication`](https://developer.android.com/reference/android/net/VpnService.Builder#addDisallowedApplication(java.lang.String)).
+Only one VPN can run at a time. Always-on/lockdown mode, automatic boot startup,
+DNS configuration, multiple profiles, and private key import/export are not
+implemented.
+
+Device verification: install the APK on an arm64 phone or x86-64 emulator,
+configure it and a desktop as above, and ping the desktop's IPv4/IPv6 tunnel
+addresses from another Android app (miki itself bypasses the VPN). Verify that
+disconnect, permission revocation, repeated reconnects, and switching Wi-Fi to
+mobile data stop/recover as expected. Host Rust tests and Android lint do not
+replace this device test.
+
+## Desktop installation
 
 To cross-compile a Windows x86-64 executable on Linux, install a MinGW-w64 C
 compiler (`x86_64-w64-mingw32-gcc`) and the Rust Windows GNU target, then build:

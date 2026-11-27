@@ -1705,10 +1705,13 @@ dependencies = [
  "hex",
  "ipnet",
  "iroh",
+ "jni 0.21.1",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "tun",
@@ -3163,6 +3166,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -4040,3 +4044,14 @@ version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
+[[patch.unused]]
+name = "class"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "obfuscator"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "utility"
+version = "0.1.0"

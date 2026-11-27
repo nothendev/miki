@@ -30,6 +30,17 @@ impl std::ops::DerefMut for Device {
     }
 }
 
+/// Borrow a descriptor owned by Android's ParcelFileDescriptor. The caller keeps
+/// it alive until the pump returns and closes it even if initialization fails.
+#[cfg(target_os = "android")]
+pub fn from_android_fd(fd: std::os::fd::RawFd, mtu: u16) -> Result<Device> {
+    let mut config = tun::Configuration::default();
+    config.raw_fd(fd).close_fd_on_drop(false).mtu(mtu);
+    Ok(Device {
+        inner: tun::create_as_async(&config).context("attach Android VPN interface")?,
+    })
+}
+
 /// Create and configure a temporary Linux TUN device.
 #[cfg(target_os = "linux")]
 pub async fn create(config: &Config) -> Result<Device> {
