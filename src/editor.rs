@@ -89,7 +89,7 @@ pub fn apply(text: &str, patch: &str) -> Result<String> {
                     .context("expected a TOML section")?;
                 let allowed: &[&str] = match section.as_str() {
                     "interface" => &["addresses", "mtu"],
-                    "transport" => &["bind"],
+                    "transport" => &["bind", "socks_proxy"],
                     _ => &["mode", "default_token"],
                 };
                 fields(table, changes, allowed)?;
@@ -180,5 +180,27 @@ mod tests {
         assert_eq!(parsed["peers"].as_array().unwrap().len(), 2);
         assert!(apply(text, r#"{"peers":[{"_index":20}]}"#).is_err());
         assert!(apply(text, r#"{"secret_key_file":"elsewhere"}"#).is_err());
+    }
+
+    #[test]
+    fn socks_proxy_form_changes_preserve_other_transport_options() {
+        let text = "[transport]\n# choose a proxy\nsocks_proxy = 'socks5://localhost:1080' # remote access\nrelay = 'custom'\n";
+        let updated = apply(
+            text,
+            r#"{"transport":{"socks_proxy":"socks5h://user:p%40ss@127.0.0.1:9050"}}"#,
+        )
+        .unwrap();
+        assert!(updated.contains("# choose a proxy"));
+        assert!(updated.contains("# remote access"));
+        let model: serde_json::Value = serde_json::from_str(&model(&updated).unwrap()).unwrap();
+        assert_eq!(
+            model["transport"]["socks_proxy"],
+            "socks5h://user:p%40ss@127.0.0.1:9050"
+        );
+        assert_eq!(model["transport"]["relay"], "custom");
+        let removed = apply(&updated, r#"{"transport":{"socks_proxy":null}}"#).unwrap();
+        let parsed: toml::Value = toml::from_str(&removed).unwrap();
+        assert!(parsed["transport"].get("socks_proxy").is_none());
+        assert_eq!(parsed["transport"]["relay"].as_str(), Some("custom"));
     }
 }

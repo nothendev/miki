@@ -28,6 +28,7 @@ pub type Packet = (usize, Bytes);
 pub const QUEUE_SIZE: usize = 256;
 
 pub async fn bind(config: &Config, key: SecretKey) -> Result<Endpoint> {
+    config.validate()?;
     let relay_mode = crate::relay::build_mode(
         config.relay_mode(),
         config.default_relay_token(),
@@ -50,12 +51,35 @@ pub async fn bind(config: &Config, key: SecretKey) -> Result<Endpoint> {
         .secret_key(key)
         .alpns(vec![wire::ALPN.to_vec()])
         .transport_config(quic);
+    let proxy = if let Some(proxy) = &config.transport.socks_proxy {
+        let bridge = crate::proxy::Bridge::start(proxy).await?;
+        // SOCKS CONNECT carries the relay's TCP connection. Never create direct
+        // UDP paths, port mappings, or DNS-based endpoint discovery in this mode.
+        builder = builder
+            .clear_ip_transports()
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .clear_address_lookup()
+            .address_lookup(iroh::address_lookup::PkarrPublisher::n0_dns())
+            .address_lookup(iroh::address_lookup::PkarrResolver::n0_dns())
+            .proxy_url(bridge.url.clone());
+        Some(bridge)
+    } else {
+        None
+    };
     if let Some(addr) = config.transport.bind {
         builder = builder
             .bind_addr(addr)
             .context("invalid Iroh bind address")?;
     }
-    builder.bind().await.context("bind Iroh endpoint")
+    let endpoint = builder.bind().await.context("bind Iroh endpoint")?;
+    if let Some(proxy) = proxy {
+        let closed = endpoint.closed();
+        tokio::spawn(async move {
+            closed.await;
+            drop(proxy);
+        });
+    }
+    Ok(endpoint)
 }
 
 enum Event {

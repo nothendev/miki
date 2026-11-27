@@ -71,6 +71,9 @@ final class Profile {
             dynamic_mtu = false
             manage_routes = true
 
+            [transport]
+            # socks_proxy = "socks5h://127.0.0.1:1080"
+
             # Add your desktop's PUBLIC endpoint ID:
             # [[peers]]
             # name = "desktop"

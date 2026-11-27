@@ -4,6 +4,7 @@ pub mod identity;
 pub mod mobile;
 pub mod mtu;
 pub mod packet;
+pub mod proxy;
 pub mod relay;
 pub mod routing;
 pub mod transport;

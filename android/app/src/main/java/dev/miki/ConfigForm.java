@@ -43,6 +43,9 @@ final class ConfigForm extends LinearLayout {
         addView(heading(context, "Transport & relays"));
         JSONObject transport = object(model, "transport");
         field(this, transportFields, "bind", "Bind address (optional, IP:port)", Kind.OPTIONAL, transport, state(restored, "transport"), "");
+        field(this, transportFields, "socks_proxy", "SOCKS5 proxy URL (optional)", Kind.OPTIONAL, transport, state(restored, "transport"), "");
+        TextView proxyHelp = label(context, "Example: socks5h://127.0.0.1:1080. Optional credentials: socks5h://user:password@host:1080. Proxy mode requires relays and an empty bind address; direct UDP is disabled.", 13);
+        proxyHelp.setTextColor(MUTED); addView(proxyHelp); space(this, 12);
         JSONObject relay = object(model, "relay");
         dropdown(this, relayFields, "mode", "Relay mode", relay, state(restored, "relay"),
                 transport.optString("relay", "default"), new String[]{"default", "disabled", "custom"});
@@ -183,6 +186,7 @@ final class ConfigForm extends LinearLayout {
         } else initial = value.toString();
         EditText input = new EditText(getContext());
         input.setTextSize(14); input.setTextColor(INK);
+        if (key.equals("socks_proxy")) input.setHint("socks5h://127.0.0.1:1080");
         input.setInputType(kind == Kind.MTU ? InputType.TYPE_CLASS_NUMBER : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | (kind == Kind.LIST ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : kind == Kind.SECRET ? InputType.TYPE_TEXT_VARIATION_PASSWORD : 0));
         input.setSingleLine(kind != Kind.LIST);

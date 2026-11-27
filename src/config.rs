@@ -44,6 +44,8 @@ pub struct Interface {
 #[serde(deny_unknown_fields)]
 pub struct Transport {
     pub bind: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_proxy: Option<crate::proxy::SocksProxy>,
     #[serde(default, skip_serializing_if = "is_default_relay")]
     pub relay: Relay,
 }
@@ -143,6 +145,17 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         crate::relay::validate(self.relay_mode(), self.default_relay_token(), &self.relays)?;
+        if let Some(proxy) = &self.transport.socks_proxy {
+            proxy.validate()?;
+            ensure!(
+                self.relay_mode() != Relay::Disabled,
+                "SOCKS proxy requires relays; relay.mode must be default or custom"
+            );
+            ensure!(
+                self.transport.bind.is_none(),
+                "transport.bind cannot be used with a SOCKS proxy; direct UDP is disabled in proxy mode"
+            );
+        }
         ensure!(
             !self.secret_key_file.as_os_str().is_empty(),
             "secret_key_file must not be empty"

@@ -1,0 +1,21 @@
+secret_key_file = "miki.key"
+relay.mode = "default"
+
+[interface]
+name = "miki0"
+addresses = ["10.42.0.3/32", "fd42::3/128"]
+mtu = 1500
+dynamic_mtu = true
+manage_routes = true
+
+[transport]
+# Use socks5:// or socks5h://. Destination DNS is resolved by the proxy.
+socks_proxy = "socks5h://127.0.0.1:1080"
+# Optional credentials: socks5h://user:p%40ss@proxy.example:1080
+# Leave transport.bind unset. Proxy mode uses relays and disables direct UDP.
+
+[[peers]]
+name = "desktop"
+endpoint_id = "REPLACE_WITH_DESKTOP_PUBLIC_ENDPOINT_ID"
+allowed_ips = ["10.42.0.1/32", "fd42::1/128"]
+connect = "active"

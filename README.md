@@ -91,6 +91,39 @@ disconnect, permission revocation, repeated reconnects, and switching Wi-Fi to
 mobile data stop/recover as expected. Host Rust tests and Android lint do not
 replace this device test.
 
+## SOCKS5 proxy
+
+On Android, open **Edit configuration → Form → SOCKS5 proxy URL**, or set the same
+option in TOML on any supported platform:
+
+```toml
+[transport]
+socks_proxy = "socks5h://127.0.0.1:1080"
+# With username/password authentication (URL-encode reserved characters):
+# socks_proxy = "socks5h://user:p%40ss@proxy.example:1080"
+```
+
+Both `socks5://` and `socks5h://` use SOCKS5 CONNECT with proxy-side destination
+DNS resolution; the default proxy port is 1080. IPv4/IPv6 proxy addresses and
+destinations are supported. Anonymous and username/password authentication follow
+[RFC 1928](https://www.rfc-editor.org/rfc/rfc1928) and
+[RFC 1929](https://www.rfc-editor.org/rfc/rfc1929). Credentials must each be
+1–255 bytes after URL decoding. Proxy credentials are excluded from Rust Debug
+output and configuration error messages.
+
+Proxy mode carries encrypted Iroh connections through relays. It disables direct
+UDP connections, NAT traversal/port mapping, and DNS-based peer lookup; HTTP(S)
+peer discovery and relay traffic go through the SOCKS server. `relay.mode` must
+be `default` or `custom`, and `transport.bind` must be unset. It does not use
+SOCKS UDP ASSOCIATE or fall back to direct connections if the proxy fails. Clear
+the proxy field/remove `socks_proxy` to restore normal direct/relay operation.
+
+Only the SOCKS server's own hostname, if configured as a hostname rather than an
+IP address, is resolved locally. On Android, `127.0.0.1` refers to the phone; use
+an accessible network address for a proxy running on another device. On desktop,
+the SOCKS server must remain reachable outside the tunnel. A complete template
+is in [examples/socks-proxy.toml](examples/socks-proxy.toml).
+
 ## Desktop installation
 
 To cross-compile a Windows x86-64 executable on Linux, install a MinGW-w64 C
