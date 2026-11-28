@@ -74,11 +74,71 @@ pub fn fragment_into(
     Ok(())
 }
 
+/// `frame` contains HEADER_LEN bytes of headroom followed by a validated packet.
+/// The common single-datagram path transfers that allocation without copying.
+pub(crate) fn fragment_owned_into(
+    mut frame: BytesMut,
+    id: u64,
+    max_datagram: usize,
+    frames: &mut Vec<Bytes>,
+) -> Result<()> {
+    ensure!(
+        frame.len() > HEADER_LEN && frame.len() <= MAX_PACKET + HEADER_LEN,
+        "invalid IP packet size"
+    );
+    ensure!(
+        max_datagram > HEADER_LEN,
+        "path cannot carry miki datagrams"
+    );
+    if frame.len() <= max_datagram {
+        let total = (frame.len() - HEADER_LEN) as u16;
+        frame[..8].copy_from_slice(&id.to_be_bytes());
+        frame[8..10].copy_from_slice(&total.to_be_bytes());
+        frame[10..12].fill(0);
+        frames.push(frame.freeze());
+        Ok(())
+    } else {
+        fragment_into(&frame[HEADER_LEN..], id, max_datagram, frames)
+    }
+}
+
 struct Partial {
     data: Vec<u8>,
-    seen: Vec<bool>,
+    seen: Vec<u64>,
     filled: usize,
     created: Instant,
+}
+
+impl Partial {
+    fn mask(word: usize, start: usize, end: usize) -> u64 {
+        let low = start.saturating_sub(word * 64);
+        let high = (end - word * 64).min(64);
+        (u64::MAX >> (64 - (high - low))) << low
+    }
+
+    /// Verify overlaps before mutating anything, then copy the payload in bulk.
+    fn insert(&mut self, offset: usize, payload: &[u8]) -> bool {
+        let end = offset + payload.len();
+        let words = offset / 64..=(end - 1) / 64;
+        let covered: usize = words
+            .clone()
+            .map(|word| (self.seen[word] & Self::mask(word, offset, end)).count_ones() as usize)
+            .sum();
+        if covered != 0 {
+            for (index, &byte) in payload.iter().enumerate() {
+                let at = offset + index;
+                if self.seen[at / 64] & (1u64 << (at % 64)) != 0 && self.data[at] != byte {
+                    return false;
+                }
+            }
+        }
+        self.data[offset..end].copy_from_slice(payload);
+        for word in words {
+            self.seen[word] |= Self::mask(word, offset, end);
+        }
+        self.filled += payload.len() - covered;
+        true
+    }
 }
 
 pub struct Reassembler {
@@ -175,7 +235,7 @@ impl Reassembler {
         }
         let packet = self.packets.entry(id).or_insert_with(|| Partial {
             data: vec![0; total],
-            seen: vec![false; total],
+            seen: vec![0; total.div_ceil(64)],
             filled: 0,
             created: now,
         });
@@ -183,28 +243,10 @@ impl Reassembler {
             self.remove(id);
             return None;
         }
-        let end = offset + payload.len();
-        if !packet.seen[offset..end].contains(&true) {
-            packet.data[offset..end].copy_from_slice(payload);
-            packet.seen[offset..end].fill(true);
-            packet.filled += payload.len();
-        } else {
-            // Identical duplicates are harmless. Conflicting overlaps invalidate the packet.
-            for (i, byte) in payload.iter().enumerate() {
-                let at = offset + i;
-                if packet.seen[at] && packet.data[at] != *byte {
-                    self.remove(id);
-                    return None;
-                }
-            }
-            for (i, byte) in payload.iter().enumerate() {
-                let at = offset + i;
-                if !packet.seen[at] {
-                    packet.seen[at] = true;
-                    packet.data[at] = *byte;
-                    packet.filled += 1;
-                }
-            }
+        // Identical duplicates are harmless. Conflicting overlaps invalidate the packet.
+        if !packet.insert(offset, payload) {
+            self.remove(id);
+            return None;
         }
         if packet.filled == total {
             return self
@@ -218,6 +260,73 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_framing_matches_existing_wire_format_at_fragment_boundaries() {
+        for size in [1, 24, 63, 64, 65, 1280, 3000, 9000] {
+            let packet: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+            for limit in [HEADER_LEN + 1, 24, 1100, 1292, 1400, usize::MAX] {
+                let mut buffer = BytesMut::with_capacity(HEADER_LEN + size);
+                buffer.resize(HEADER_LEN, 0xff);
+                buffer.extend_from_slice(&packet);
+                let allocation = buffer.as_ptr();
+                let mut frames = Vec::new();
+                fragment_owned_into(buffer, u64::MAX, limit, &mut frames).unwrap();
+                assert_eq!(frames, fragment(&packet, u64::MAX, limit).unwrap());
+                if frames.len() == 1 {
+                    assert_eq!(frames[0].as_ptr(), allocation);
+                }
+            }
+        }
+        for length in [0, HEADER_LEN, MAX_PACKET + HEADER_LEN + 1] {
+            let mut buffer = BytesMut::new();
+            buffer.resize(length, 0);
+            assert!(fragment_owned_into(buffer, 1, 1400, &mut Vec::new()).is_err());
+        }
+        let mut buffer = BytesMut::new();
+        buffer.resize(HEADER_LEN + 1, 0);
+        assert!(fragment_owned_into(buffer, 1, HEADER_LEN, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn bitmap_coverage_matches_byte_reference_with_overlaps_and_conflicts() {
+        let mut seed = 42u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed as usize
+        };
+        for total in [1, 63, 64, 65, 127, 128, 129, 1500, 9000] {
+            let source: Vec<_> = (0..total).map(|i| (i % 251) as u8).collect();
+            let mut partial = Partial {
+                data: vec![0; total],
+                seen: vec![0; total.div_ceil(64)],
+                filled: 0,
+                created: Instant::now(),
+            };
+            let mut expected = vec![0; total];
+            let mut seen = vec![false; total];
+            for iteration in 0..256 {
+                let start = random() % total;
+                let end = start + 1 + random() % (total - start);
+                let mut payload = source[start..end].to_vec();
+                if iteration % 7 == 0 {
+                    payload[0] ^= 0xff;
+                }
+                let valid = payload
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &byte)| !seen[start + index] || expected[start + index] == byte);
+                assert_eq!(partial.insert(start, &payload), valid);
+                if valid {
+                    expected[start..end].copy_from_slice(&payload);
+                    seen[start..end].fill(true);
+                }
+                assert_eq!(partial.data, expected);
+                assert_eq!(partial.filled, seen.iter().filter(|&&seen| seen).count());
+            }
+            assert_eq!(partial.seen.len(), total.div_ceil(64));
+        }
+    }
 
     #[test]
     fn mtu_control_is_validated_and_never_delivered_as_ip() {

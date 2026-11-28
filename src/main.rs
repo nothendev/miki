@@ -7,10 +7,6 @@ use miki::{
     config::{Config, Interface, Transport, Windows},
     identity, transport, tunnel,
 };
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinSet,
-};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -88,7 +84,7 @@ async fn main() -> Result<()> {
                 relays: Vec::new(),
                 windows: Windows {
                     auto_setup: cli.auto_wintun || cfg!(windows),
-                    wintun_dll: None,
+                    ..Windows::default()
                 },
                 peers: Vec::new(),
             };
@@ -131,25 +127,11 @@ async fn main() -> Result<()> {
                             "no peers configured; add [[peers]] sections to exchange packets"
                         );
                     }
-                    let (out_tx, out_rx) = mpsc::channel(transport::QUEUE_SIZE);
-                    let (in_tx, in_rx) = mpsc::channel(transport::QUEUE_SIZE);
-                    let (mtu_tx, mtu_rx) = watch::channel(config.interface.initial_mtu());
-                    let mut tasks = JoinSet::new();
-                    tasks.spawn(transport::run(
-                        endpoint.clone(),
-                        config.peers.clone(),
-                        config.interface.mtu,
-                        out_rx,
-                        in_tx,
-                        Some(mtu_tx),
-                    ));
                     let result = tokio::select! {
-                        result = tunnel::pump(&mut device, &config, out_tx, in_rx, mtu_rx) => result,
-                        result = tasks.join_next() => result.expect("transport task exists").context("transport task failed").and_then(|result| result),
+                        result = tunnel::run(&mut device, &config, endpoint.clone()) => result,
                         result = shutdown() => result,
                     };
                     info!("shutting down");
-                    tasks.shutdown().await;
                     endpoint.close().await;
                     drop(device);
                     result?;

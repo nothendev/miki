@@ -156,6 +156,7 @@ The CLI flag is equivalent to:
 [windows]
 auto_setup = true
 # wintun_dll = 'drivers\wintun.dll' # optional; relative to this TOML file
+# ring_capacity = 4194304 # bytes; default 4 MiB
 ```
 
 `init` enables this option when run on Windows; older/handwritten configurations
@@ -168,6 +169,15 @@ also creates connected routes for interface address prefixes; use `/32` and
 `/128` addresses if only explicit `allowed_ips` routes should select the tunnel.
 Wintun requires native Windows; Wine can smoke-test CLI/configuration commands
 but cannot validate the kernel driver or tunnel traffic.
+
+`windows.ring_capacity` must be a power of two from 131072 (128 KiB) to
+67108864 (64 MiB) bytes. The default is 4 MiB, replacing the previous implicit
+64 MiB capacity. Larger rings can absorb longer bursts at the cost of memory
+and more queued traffic. Set `ring_capacity = 67108864` to retain the previous
+capacity when comparing performance. The Windows reader uses one dedicated
+thread, copies accepted packets directly into frame storage, and joins on
+shutdown. Full application queues and full Wintun send rings drop packets;
+shutdown logs report queue, invalid-packet, and ring drop counts.
 
 On Alice's machine:
 

@@ -25,13 +25,16 @@ toml = "1"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tun = { version = "0.8.15", features = ["async"] }
 url = "2"
+
+[target.'cfg(not(windows))'.dependencies]
+tun = { version = "0.8.15", features = ["async"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"
 
 [target.'cfg(windows)'.dependencies]
+wintun-bindings = { version = "0.7.40", default-features = false, features = ["panic_on_unsent_packets", "enable_inner_logging", "winreg"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]

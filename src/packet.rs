@@ -1,5 +1,132 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use bytes::{Bytes, BytesMut};
+
+use crate::{routing::Routes, transport::Packet, wire};
+
+/// Private handoff types: packet contents and their route cannot change after
+/// validation. Public tuple-based APIs still validate at their own boundary.
+pub(crate) struct OutboundPacket {
+    peer: usize,
+    storage: OutboundStorage,
+}
+
+enum OutboundStorage {
+    Framed(BytesMut),
+    Raw(Bytes),
+}
+
+impl OutboundPacket {
+    pub(crate) fn new(packet: &[u8], routes: &Routes, mtu: u16) -> Option<Self> {
+        if packet.len() > usize::from(mtu) {
+            return None;
+        }
+        let peer = routes.destination(packet)?;
+        let mut frame = BytesMut::with_capacity(wire::HEADER_LEN + packet.len());
+        frame.resize(wire::HEADER_LEN, 0);
+        frame.extend_from_slice(packet);
+        Some(Self {
+            peer,
+            storage: OutboundStorage::Framed(frame),
+        })
+    }
+
+    pub(crate) fn peer(&self) -> usize {
+        self.peer
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.storage {
+            OutboundStorage::Framed(frame) => frame.len() - wire::HEADER_LEN,
+            OutboundStorage::Raw(packet) => packet.len(),
+        }
+    }
+
+    pub(crate) fn into_frames(
+        self,
+        id: u64,
+        max_datagram: usize,
+        frames: &mut Vec<Bytes>,
+    ) -> anyhow::Result<()> {
+        match self.storage {
+            OutboundStorage::Framed(frame) => {
+                wire::fragment_owned_into(frame, id, max_datagram, frames)
+            }
+            OutboundStorage::Raw(packet) => wire::fragment_into(&packet, id, max_datagram, frames),
+        }
+    }
+}
+
+pub(crate) trait Outbound: Send + 'static {
+    fn validate(self, routes: &Routes, mtu: u16) -> Option<OutboundPacket>;
+}
+
+impl Outbound for OutboundPacket {
+    fn validate(self, _routes: &Routes, _mtu: u16) -> Option<Self> {
+        Some(self)
+    }
+}
+
+impl Outbound for Packet {
+    fn validate(self, routes: &Routes, mtu: u16) -> Option<OutboundPacket> {
+        if self.1.len() > usize::from(mtu) || routes.destination(&self.1) != Some(self.0) {
+            return None;
+        }
+        Some(OutboundPacket {
+            peer: self.0,
+            storage: OutboundStorage::Raw(self.1),
+        })
+    }
+}
+
+impl From<OutboundPacket> for Packet {
+    fn from(packet: OutboundPacket) -> Self {
+        let payload = match packet.storage {
+            OutboundStorage::Framed(frame) => frame.freeze().slice(wire::HEADER_LEN..),
+            OutboundStorage::Raw(packet) => packet,
+        };
+        (packet.peer, payload)
+    }
+}
+
+pub(crate) struct InboundPacket {
+    peer: usize,
+    packet: Bytes,
+}
+
+impl InboundPacket {
+    pub(crate) fn new(peer: usize, packet: Bytes, routes: &Routes, mtu: u16) -> Option<Self> {
+        (packet.len() <= usize::from(mtu) && routes.permits_source(peer, &packet))
+            .then_some(Self { peer, packet })
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        self.packet
+    }
+}
+
+pub(crate) trait Inbound: Send + 'static {
+    fn validate(self, routes: &Routes, mtu: u16) -> Option<InboundPacket>;
+}
+
+impl Inbound for InboundPacket {
+    fn validate(self, _routes: &Routes, _mtu: u16) -> Option<Self> {
+        Some(self)
+    }
+}
+
+impl Inbound for Packet {
+    fn validate(self, routes: &Routes, mtu: u16) -> Option<InboundPacket> {
+        InboundPacket::new(self.0, self.1, routes, mtu)
+    }
+}
+
+impl From<InboundPacket> for Packet {
+    fn from(packet: InboundPacket) -> Self {
+        (packet.peer, packet.packet)
+    }
+}
+
 /// Parse a complete L3 packet, rejecting truncation, trailing data and IPv6 jumbograms.
 /// Fragmented IPv4 packets and IPv6 extension headers retain their ordinary IP semantics.
 pub fn addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
@@ -53,6 +180,53 @@ pub(crate) fn ipv4(src: [u8; 4], dst: [u8; 4], size: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn routes() -> Routes {
+        let config: crate::config::Config = toml::from_str(&format!(
+            "secret_key_file = 'unused.key'\n[interface]\naddresses = ['10.0.0.1/32']\n[[peers]]\nname = 'remote'\nendpoint_id = '{}'\nallowed_ips = ['10.0.0.2/32']\n",
+            iroh::SecretKey::from_bytes(&[1; 32]).public(),
+        )).unwrap();
+        Routes::new(&config.peers)
+    }
+
+    #[test]
+    fn outbound_ownership_preserves_headroom_without_a_framing_copy() {
+        let routes = routes();
+        let mut source = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 1280);
+        let packet = OutboundPacket::new(&source, &routes, 1280).unwrap();
+        assert_eq!(packet.peer(), 0);
+        let OutboundStorage::Framed(frame) = &packet.storage else {
+            panic!("missing headroom")
+        };
+        let allocation = frame.as_ptr();
+        source[20] = 42;
+        let mut frames = Vec::new();
+        packet.into_frames(7, 1400, &mut frames).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].as_ptr(), allocation);
+        let received = wire::Reassembler::new(1280)
+            .push_owned(frames.pop().unwrap(), std::time::Instant::now())
+            .unwrap();
+        source[20] = 0;
+        assert_eq!(received.as_ref(), source);
+    }
+
+    #[test]
+    fn public_packets_require_valid_routes_sources_sizes_and_peer_labels() {
+        let routes = routes();
+        let outbound: Bytes = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 1280).into();
+        assert!(Outbound::validate((0, outbound.clone()), &routes, 1280).is_some());
+        assert!(Outbound::validate((1, outbound.clone()), &routes, 1280).is_none());
+        assert!(Outbound::validate((usize::MAX, outbound.clone()), &routes, 1280).is_none());
+        assert!(OutboundPacket::new(&outbound, &routes, 1279).is_none());
+        assert!(Outbound::validate((0, outbound.slice(..1279)), &routes, 1280).is_none());
+        assert!(OutboundPacket::new(&[0; 40], &routes, 1280).is_none());
+        let inbound: Bytes = ipv4([10, 0, 0, 2], [10, 0, 0, 1], 1280).into();
+        assert!(Inbound::validate((0, inbound.clone()), &routes, 1280).is_some());
+        assert!(Inbound::validate((1, inbound.clone()), &routes, 1280).is_none());
+        assert!(Inbound::validate((0, inbound), &routes, 1279).is_none());
+        assert!(Inbound::validate((0, outbound), &routes, 1280).is_none());
+    }
 
     #[test]
     fn parses_ip_and_rejects_malformed_lengths() {

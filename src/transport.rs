@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 use crate::{
     config::{Config, ConnectMode, Peer, Relay},
     mtu::{self, PeerMtu},
+    packet::{InboundPacket, Outbound},
     routing::Routes,
     wire::{self, Reassembler},
 };
@@ -102,10 +103,27 @@ pub async fn run(
     endpoint: Endpoint,
     peers: Vec<Peer>,
     mtu: u16,
-    mut outgoing: mpsc::Receiver<Packet>,
+    outgoing: mpsc::Receiver<Packet>,
     incoming: mpsc::Sender<Packet>,
     mtu_updates: Option<watch::Sender<u16>>,
 ) -> Result<()> {
+    run_inner(endpoint, peers, mtu, outgoing, incoming, mtu_updates).await
+}
+
+// Only the tunnel's private channels can bypass boundary validation. They are
+// constructed together from the same immutable peer configuration.
+pub(crate) async fn run_inner<O, I>(
+    endpoint: Endpoint,
+    peers: Vec<Peer>,
+    mtu: u16,
+    mut outgoing: mpsc::Receiver<O>,
+    incoming: mpsc::Sender<I>,
+    mtu_updates: Option<watch::Sender<u16>>,
+) -> Result<()>
+where
+    O: Outbound,
+    I: From<InboundPacket> + Send + 'static,
+{
     let local = endpoint.id();
     let by_id: HashMap<_, _> = peers
         .iter()
@@ -120,7 +138,8 @@ pub async fn run(
     let mut tasks = JoinSet::new();
     let mut packet_id = 0u64;
     let mut packets = Vec::with_capacity(BATCH_SIZE);
-    let mut frames = Vec::with_capacity(BATCH_SIZE);
+    let mut batches: Vec<_> = (0..peers.len()).map(|_| PeerBatch::default()).collect();
+    let mut active_peers = Vec::with_capacity(BATCH_SIZE);
     let announcement = wire::mtu_announcement(mtu);
     let mut mtu_tick = interval(Duration::from_secs(1));
     mtu_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -143,12 +162,12 @@ pub async fn run(
         tokio::select! {
             count = outgoing.recv_many(&mut packets, BATCH_SIZE) => {
                 if count == 0 { return Ok(()); }
-                let mut batch_peer = None;
-                for (peer, packet) in packets.drain(..) {
-                    if packet.len() > usize::from(mtu) || routes.destination(&packet) != Some(peer) {
-                        debug!(peer, "dropping invalid outbound packet");
+                for packet in packets.drain(..) {
+                    let Some(packet) = packet.validate(&routes, mtu) else {
+                        debug!("dropping invalid outbound packet");
                         continue;
-                    }
+                    };
+                    let peer = packet.peer();
                     let Some(conn) = connections.get(peer).and_then(Option::as_ref) else {
                         debug!(peer, "dropping packet while peer is disconnected");
                         continue;
@@ -157,21 +176,26 @@ pub async fn run(
                         debug!(peer, "dropping packet above peer receive MTU");
                         continue;
                     }
-                    if let Some(max) = conn.max_datagram_size() {
-                        if batch_peer != Some(peer)
-                            && let Some(previous) = batch_peer {
-                            send_frames(previous, connections[previous].as_ref().unwrap(), &mut frames);
-                        }
-                        batch_peer = Some(peer);
+                    let batch = &mut batches[peer];
+                    if !batch.active {
+                        batch.active = true;
+                        batch.max_datagram = conn.max_datagram_size();
+                        active_peers.push(peer);
+                    }
+                    if let Some(max) = batch.max_datagram {
                         packet_id = packet_id.wrapping_add(1);
-                        wire::fragment_into(&packet, packet_id, max, &mut frames)?;
-                        if frames.len() >= BATCH_SIZE {
-                            send_frames(peer, conn, &mut frames);
+                        packet.into_frames(packet_id, max, &mut batch.frames)?;
+                        if batch.frames.len() >= BATCH_SIZE {
+                            send_frames(peer, conn, &mut batch.frames);
                         }
                     }
                 }
-                if let Some(peer) = batch_peer {
-                    send_frames(peer, connections[peer].as_ref().unwrap(), &mut frames);
+                // Group only packets already drained from the channel. There is no
+                // batching delay, and each peer retains its original packet order.
+                for peer in active_peers.drain(..) {
+                    let batch = &mut batches[peer];
+                    send_frames(peer, connections[peer].as_ref().unwrap(), &mut batch.frames);
+                    batch.active = false;
                 }
             }
             _ = mtu_tick.tick() => {
@@ -250,6 +274,13 @@ pub async fn run(
     }
 }
 
+#[derive(Default)]
+struct PeerBatch {
+    frames: Vec<Bytes>,
+    max_datagram: Option<usize>,
+    active: bool,
+}
+
 fn send_frames(peer: usize, conn: &Connection, frames: &mut Vec<Bytes>) {
     let result = match frames.len() {
         0 => return,
@@ -263,12 +294,12 @@ fn send_frames(peer: usize, conn: &Connection, frames: &mut Vec<Bytes>) {
     }
 }
 
-async fn read_packets(
+async fn read_packets<I: From<InboundPacket> + Send + 'static>(
     conn: Connection,
     peer: usize,
     mtu: u16,
     routes: Arc<Routes>,
-    incoming: mpsc::Sender<Packet>,
+    incoming: mpsc::Sender<I>,
     events: mpsc::Sender<Event>,
 ) {
     let mut assembler = Reassembler::new(mtu);
@@ -290,9 +321,9 @@ async fn read_packets(
                         continue;
                     }
                     if let Some(packet) = assembler.push_owned(frame, now) {
-                        if routes.permits_source(peer, &packet) {
+                        if let Some(packet) = InboundPacket::new(peer, packet, &routes, mtu) {
                             // Bound memory and preserve datagram loss semantics under load.
-                            let _ = incoming.try_send((peer, packet));
+                            let _ = incoming.try_send(packet.into());
                         } else {
                             debug!(peer, "dropped invalid or spoofed IP packet");
                         }

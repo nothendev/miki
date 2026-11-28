@@ -50,13 +50,30 @@ pub struct Transport {
     pub relay: Relay,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Windows {
     #[serde(default)]
     pub auto_setup: bool,
     /// Relative paths resolve from the TOML file. None loads next to miki.exe.
     pub wintun_dll: Option<PathBuf>,
+    /// Wintun ring capacity in bytes, a power of two from 128 KiB to 64 MiB.
+    #[serde(default = "default_ring_capacity")]
+    pub ring_capacity: u32,
+}
+
+fn default_ring_capacity() -> u32 {
+    4 * 1024 * 1024
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            auto_setup: false,
+            wintun_dll: None,
+            ring_capacity: default_ring_capacity(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -144,6 +161,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (128 * 1024..=64 * 1024 * 1024).contains(&self.windows.ring_capacity)
+                && self.windows.ring_capacity.is_power_of_two(),
+            "windows.ring_capacity must be a power of two between 131072 and 67108864 bytes"
+        );
         crate::relay::validate(self.relay_mode(), self.default_relay_token(), &self.relays)?;
         if let Some(proxy) = &self.transport.socks_proxy {
             proxy.validate()?;
@@ -370,6 +392,31 @@ mod tests {
         assert_eq!(
             c.windows.wintun_dll.unwrap(),
             dir.path().join("driver/wintun.dll")
+        );
+    }
+
+    #[test]
+    fn wintun_ring_capacity_has_a_bounded_power_of_two_size() {
+        let mut config = config();
+        assert_eq!(config.windows.ring_capacity, 4 * 1024 * 1024);
+        for capacity in [128 * 1024, 1024 * 1024, 64 * 1024 * 1024] {
+            config.windows.ring_capacity = capacity;
+            let text = toml::to_string(&config).unwrap();
+            let decoded: Config = toml::from_str(&text).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(decoded.windows.ring_capacity, capacity);
+        }
+        for capacity in [0, 64 * 1024, 128 * 1024 + 1, 128 * 1024 * 1024, u32::MAX] {
+            config.windows.ring_capacity = capacity;
+            assert!(config.validate().is_err(), "accepted {capacity}");
+        }
+        let text = "secret_key_file = 'miki.key'\n[interface]\naddresses = ['10.42.0.1/32']\n[windows]\nauto_setup = true\n";
+        assert_eq!(
+            toml::from_str::<Config>(text)
+                .unwrap()
+                .windows
+                .ring_capacity,
+            4 * 1024 * 1024
         );
     }
 

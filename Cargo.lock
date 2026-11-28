@@ -1719,6 +1719,7 @@ dependencies = [
  "tun",
  "url",
  "windows-sys 0.61.2",
+ "wintun-bindings",
 ]
 
 [[package]]

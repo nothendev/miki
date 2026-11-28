@@ -16,7 +16,7 @@ use jni::{
     objects::{GlobalRef, JClass, JObject, JString},
     sys::{jint, jlong, jstring},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::{identity, mobile, transport, tunnel};
 
@@ -231,9 +231,6 @@ pub extern "system" fn Java_dev_miki_Native_run(
             };
             let result = async {
                 env.call_method(&service, "onNativeReady", "()V", &[])?;
-                let (out_tx, out_rx) = mpsc::channel(transport::QUEUE_SIZE);
-                let (in_tx, in_rx) = mpsc::channel(transport::QUEUE_SIZE);
-                let (_mtu_tx, mtu_rx) = watch::channel(config.interface.mtu);
                 let network_changes = async {
                     while network.changed().await.is_ok() {
                         endpoint.network_change().await;
@@ -241,12 +238,12 @@ pub extern "system" fn Java_dev_miki_Native_run(
                     Ok(())
                 };
                 tokio::select! {
-                    result = tunnel::pump(&mut device, &config, out_tx, in_rx, mtu_rx) => result,
-                    result = transport::run(endpoint.clone(), config.peers.clone(), config.interface.mtu, out_rx, in_tx, None) => result,
+                    result = tunnel::run(&mut device, &config, endpoint.clone()) => result,
                     _ = stop.wait_for(|value| *value) => Ok(()),
                     result = network_changes => result,
                 }
-            }.await;
+            }
+            .await;
             endpoint.close().await;
             result
         })
