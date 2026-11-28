@@ -13,7 +13,7 @@ use iroh::{
 use tokio::{
     sync::{Semaphore, mpsc, watch},
     task::JoinSet,
-    time::{MissedTickBehavior, interval, sleep, timeout},
+    time::{MissedTickBehavior, interval, sleep, sleep_until, timeout},
 };
 use tracing::{debug, info, warn};
 
@@ -26,6 +26,7 @@ use crate::{
 
 pub type Packet = (usize, Bytes);
 pub const QUEUE_SIZE: usize = 256;
+const BATCH_SIZE: usize = 32;
 
 pub async fn bind(config: &Config, key: SecretKey) -> Result<Endpoint> {
     config.validate()?;
@@ -118,6 +119,9 @@ pub async fn run(
     let handshakes = Arc::new(Semaphore::new(32));
     let mut tasks = JoinSet::new();
     let mut packet_id = 0u64;
+    let mut packets = Vec::with_capacity(BATCH_SIZE);
+    let mut frames = Vec::with_capacity(BATCH_SIZE);
+    let announcement = wire::mtu_announcement(mtu);
     let mut mtu_tick = interval(Duration::from_secs(1));
     mtu_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -137,35 +141,44 @@ pub async fn run(
 
     loop {
         tokio::select! {
-            packet = outgoing.recv() => {
-                let Some((peer, packet)) = packet else { return Ok(()); };
-                if packet.len() > usize::from(mtu) || routes.destination(&packet) != Some(peer) {
-                    debug!(peer, "dropping invalid outbound packet");
-                    continue;
-                }
-                let Some(conn) = connections.get(peer).and_then(Option::as_ref) else {
-                    debug!(peer, "dropping packet while peer is disconnected");
-                    continue;
-                };
-                if peer_limits[peer].is_some_and(|limit| packet.len() > usize::from(limit)) {
-                    debug!(peer, "dropping packet above peer receive MTU");
-                    continue;
-                }
-                if let Some(max) = conn.max_datagram_size() {
-                    packet_id = packet_id.wrapping_add(1);
-                    for frame in wire::fragment(&packet, packet_id, max)? {
-                        if let Err(error) = conn.send_datagram(frame) {
-                            debug!(peer, %error, "dropping packet on send failure");
-                            break;
+            count = outgoing.recv_many(&mut packets, BATCH_SIZE) => {
+                if count == 0 { return Ok(()); }
+                let mut batch_peer = None;
+                for (peer, packet) in packets.drain(..) {
+                    if packet.len() > usize::from(mtu) || routes.destination(&packet) != Some(peer) {
+                        debug!(peer, "dropping invalid outbound packet");
+                        continue;
+                    }
+                    let Some(conn) = connections.get(peer).and_then(Option::as_ref) else {
+                        debug!(peer, "dropping packet while peer is disconnected");
+                        continue;
+                    };
+                    if peer_limits[peer].is_some_and(|limit| packet.len() > usize::from(limit)) {
+                        debug!(peer, "dropping packet above peer receive MTU");
+                        continue;
+                    }
+                    if let Some(max) = conn.max_datagram_size() {
+                        if batch_peer != Some(peer)
+                            && let Some(previous) = batch_peer {
+                            send_frames(previous, connections[previous].as_ref().unwrap(), &mut frames);
+                        }
+                        batch_peer = Some(peer);
+                        packet_id = packet_id.wrapping_add(1);
+                        wire::fragment_into(&packet, packet_id, max, &mut frames)?;
+                        if frames.len() >= BATCH_SIZE {
+                            send_frames(peer, conn, &mut frames);
                         }
                     }
+                }
+                if let Some(peer) = batch_peer {
+                    send_frames(peer, connections[peer].as_ref().unwrap(), &mut frames);
                 }
             }
             _ = mtu_tick.tick() => {
                 // DATAGRAM control messages are intentionally repeated, so a lost
                 // announcement does not require a reliable stream or an ACK protocol.
                 for conn in connections.iter().flatten().filter(|c| c.close_reason().is_none()) {
-                    let _ = conn.send_datagram(wire::mtu_announcement(mtu));
+                    let _ = conn.send_datagram(announcement.clone());
                 }
                 publish_mtu(mtu, &connections, &peer_limits, &mtu_updates);
             }
@@ -209,33 +222,11 @@ pub async fn run(
                     info!(peer = %peers[peer].name, %remote, "peer connected");
                     connections[peer] = Some(conn.clone());
                     peer_limits[peer] = None;
-                    let _ = conn.send_datagram(wire::mtu_announcement(mtu));
+                    let _ = conn.send_datagram(announcement.clone());
                     let routes = routes.clone();
                     let incoming = incoming.clone();
                     let events = events_tx.clone();
-                    tasks.spawn(async move {
-                        let mut assembler = Reassembler::new(mtu);
-                        let mut last_announced = None;
-                        while let Ok(frame) = conn.read_datagram().await {
-                            if let Some(limit) = wire::announced_mtu(&frame) {
-                                if last_announced != Some(limit) && events.try_send(Event::PeerMtu {
-                                    peer, connection: conn.stable_id(), mtu: limit,
-                                }).is_ok() {
-                                    last_announced = Some(limit);
-                                }
-                                continue;
-                            }
-                            if let Some(packet) = assembler.push(&frame, Instant::now()) {
-                                if routes.permits_source(peer, &packet) {
-                                    // Bound memory and preserve datagram loss semantics under load.
-                                    let _ = incoming.try_send((peer, packet));
-                                } else {
-                                    debug!(peer, "dropped invalid or spoofed IP packet");
-                                }
-                            }
-                        }
-                        let _ = events.send(Event::Disconnected { peer, connection: conn.stable_id() }).await;
-                    });
+                    tasks.spawn(read_packets(conn, peer, mtu, routes, incoming, events));
                 }
                 Event::Disconnected { peer, connection } => {
                     if connections[peer].as_ref().is_some_and(|c| c.stable_id() == connection) {
@@ -257,6 +248,71 @@ pub async fn run(
             }
         }
     }
+}
+
+fn send_frames(peer: usize, conn: &Connection, frames: &mut Vec<Bytes>) {
+    let result = match frames.len() {
+        0 => return,
+        // Transfer ownership directly when there is no burst to amortize batching.
+        1 => conn.send_datagram(frames.pop().unwrap()),
+        _ => conn.send_many_datagrams(frames).map(|_| ()),
+    };
+    frames.clear();
+    if let Err(error) = result {
+        debug!(peer, %error, "dropping packet batch on send failure");
+    }
+}
+
+async fn read_packets(
+    conn: Connection,
+    peer: usize,
+    mtu: u16,
+    routes: Arc<Routes>,
+    incoming: mpsc::Sender<Packet>,
+    events: mpsc::Sender<Event>,
+) {
+    let mut assembler = Reassembler::new(mtu);
+    let mut last_announced = None;
+    let mut frames = std::array::from_fn::<_, BATCH_SIZE, _>(|_| Bytes::new());
+    loop {
+        tokio::select! {
+            result = conn.read_many_datagrams(&mut frames) => {
+                let Ok(count) = result else { break; };
+                let now = Instant::now();
+                for frame in &mut frames[..count] {
+                    let frame = std::mem::take(frame);
+                    if let Some(limit) = wire::announced_mtu(&frame) {
+                        if last_announced != Some(limit) && events.try_send(Event::PeerMtu {
+                            peer, connection: conn.stable_id(), mtu: limit,
+                        }).is_ok() {
+                            last_announced = Some(limit);
+                        }
+                        continue;
+                    }
+                    if let Some(packet) = assembler.push_owned(frame, now) {
+                        if routes.permits_source(peer, &packet) {
+                            // Bound memory and preserve datagram loss semantics under load.
+                            let _ = incoming.try_send((peer, packet));
+                        } else {
+                            debug!(peer, "dropped invalid or spoofed IP packet");
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match assembler.next_expiration() {
+                    Some(deadline) => sleep_until(deadline.into()).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => assembler.expire(Instant::now()),
+        }
+    }
+    let _ = events
+        .send(Event::Disconnected {
+            peer,
+            connection: conn.stable_id(),
+        })
+        .await;
 }
 
 fn publish_mtu(

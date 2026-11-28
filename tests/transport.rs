@@ -257,3 +257,103 @@ async fn raw_ip_round_trip_fragmentation_and_unknown_peer_rejection() {
     b.close().await;
     stranger.close().await;
 }
+
+#[tokio::test]
+async fn packet_bursts_keep_peer_boundaries_and_fragmented_replies() {
+    let a = endpoint(SecretKey::from_bytes(&[11; 32])).await;
+    let b = endpoint(SecretKey::from_bytes(&[12; 32])).await;
+    let c = endpoint(SecretKey::from_bytes(&[13; 32])).await;
+    let mut peers = vec![peer(&b, &["10.42.0.2/32"]), peer(&c, &["10.42.0.3/32"])];
+    for peer in &mut peers {
+        peer.connect = ConnectMode::Passive;
+    }
+    let (tx, outgoing) = mpsc::channel(256);
+    let (incoming, mut rx) = mpsc::channel(256);
+    let transport_task = tokio::spawn(transport::run(
+        a.clone(),
+        peers,
+        9000,
+        outgoing,
+        incoming,
+        None,
+    ));
+    let mut echo_tasks = tokio::task::JoinSet::new();
+    for (index, remote) in [b.clone(), c.clone()].into_iter().enumerate() {
+        let conn = remote
+            .connect(peer(&a, &[]).address(), wire::ALPN)
+            .await
+            .unwrap();
+        // This announcement is sent after the transport installs the connection.
+        let announcement = timeout(Duration::from_secs(3), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire::announced_mtu(&announcement), Some(9000));
+        echo_tasks.spawn(async move {
+            let mut assembler = wire::Reassembler::new(9000);
+            let mut id = 0;
+            while let Ok(frame) = conn.read_datagram().await {
+                if let Some(packet) = assembler.push_owned(frame, std::time::Instant::now()) {
+                    assert_eq!(&packet[16..20], &[10, 42, 0, index as u8 + 2]);
+                    let mut response = packet.to_vec();
+                    response[12..16].copy_from_slice(&packet[16..20]);
+                    response[16..20].copy_from_slice(&packet[12..16]);
+                    id += 1;
+                    let frames =
+                        wire::fragment(&response, id, conn.max_datagram_size().unwrap()).unwrap();
+                    conn.send_many_datagrams(&frames).unwrap();
+                }
+            }
+        });
+    }
+    // Consecutive groups and alternating destinations cover flushes within and between batches.
+    let requests: Vec<_> = (0..96usize)
+        .map(|tag| {
+            let peer = if tag < 64 { tag / 32 } else { tag % 2 };
+            let mut packet = ipv4(
+                [10, 42, 0, 1],
+                [10, 42, 0, peer as u8 + 2],
+                [1280, 3000, 9000][tag % 3],
+            )
+            .to_vec();
+            packet[20..24].copy_from_slice(&(tag as u32).to_be_bytes());
+            (peer, Bytes::from(packet))
+        })
+        .collect();
+    let mut seen = [false; 96];
+    timeout(Duration::from_secs(10), async {
+        let mut retry = interval(Duration::from_millis(200));
+        while seen.contains(&false) {
+            tokio::select! {
+                _ = retry.tick() => {
+                    for (tag, packet) in requests.iter().enumerate() {
+                        if !seen[tag] { tx.send(packet.clone()).await.unwrap(); }
+                    }
+                    // Invalid route labels must not cross peers or poison a pending batch.
+                    tx.send((1, requests[0].1.clone())).await.unwrap();
+                    tx.send((usize::MAX, requests[0].1.clone())).await.unwrap();
+                }
+                packet = rx.recv() => {
+                    let (peer, response) = packet.unwrap();
+                    let tag = u32::from_be_bytes(response[20..24].try_into().unwrap()) as usize;
+                    let (expected_peer, request) = &requests[tag];
+                    assert_eq!(peer, *expected_peer);
+                    let mut expected = request.to_vec();
+                    expected[12..16].copy_from_slice(&request[16..20]);
+                    expected[16..20].copy_from_slice(&request[12..16]);
+                    assert_eq!(response.as_ref(), expected);
+                    seen[tag] = true;
+                }
+                result = echo_tasks.join_next() => panic!("echo task stopped: {result:?}"),
+            }
+        }
+    })
+    .await
+    .expect("packet burst did not reach both peers");
+    drop(tx);
+    transport_task.await.unwrap().unwrap();
+    echo_tasks.shutdown().await;
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}

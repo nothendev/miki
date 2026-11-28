@@ -177,4 +177,31 @@ if ip link show dev miki0 >/dev/null 2>&1; then
     echo "Alice's TUN survived shutdown" >&2
     exit 1
 fi
-echo "PASS: real TUN IPv4/IPv6, 8 KB packets, peer restart, shutdown cleanup (dynamic_mtu=$dynamic_mtu)"
+
+# A failure late in the setup batch must remove earlier addresses/routes and
+# preserve the conflicting route owned by somebody else.
+ip -6 route add fd42::2/128 dev lo
+"$binary" run --config "$test_dir/alice.toml" >>"$test_dir/alice.log" 2>&1 &
+alice_pid=$!
+for _ in {1..50}; do
+    if ! kill -0 "$alice_pid" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+if kill -0 "$alice_pid" 2>/dev/null; then
+    echo "Setup did not reject a conflicting route" >&2
+    exit 1
+fi
+if wait "$alice_pid"; then
+    echo "Conflicting route unexpectedly succeeded" >&2
+    exit 1
+fi
+alice_pid=
+if ip link show dev miki0 >/dev/null 2>&1; then
+    echo "TUN survived a partial setup failure" >&2
+    exit 1
+fi
+[[ -z $(ip -4 route show exact 10.42.0.2/32) ]]
+conflicting_route=$(ip -6 route show exact fd42::2/128)
+[[ $conflicting_route == *"dev lo"* ]]
+ip -6 route del fd42::2/128 dev lo
+echo "PASS: real TUN IPv4/IPv6, 8 KB packets, peer restart, shutdown and setup failure cleanup (dynamic_mtu=$dynamic_mtu)"

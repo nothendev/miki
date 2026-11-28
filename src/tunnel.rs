@@ -44,6 +44,7 @@ pub fn from_android_fd(fd: std::os::fd::RawFd, mtu: u16) -> Result<Device> {
 /// Create and configure a temporary Linux TUN device.
 #[cfg(target_os = "linux")]
 pub async fn create(config: &Config) -> Result<Device> {
+    config.validate()?;
     let interface = &config.interface;
     // Refuse to attach to somebody else's TUN; dropping a newly created, nonpersistent
     // device removes its addresses and routes, including after partial setup failures.
@@ -64,22 +65,20 @@ pub async fn create(config: &Config) -> Result<Device> {
         .layer(tun::Layer::L3);
     let device = tun::create_as_async(&tun_config)
         .context("create TUN interface (requires Linux /dev/net/tun and root or CAP_NET_ADMIN)")?;
+    // Names and addresses are validated above, so each command is one batch line.
+    let mut commands = String::new();
     for address in &interface.addresses {
-        let text = address.to_string();
-        let mut args = vec![
-            "address",
-            "add",
-            &text,
-            "dev",
-            &interface.name,
-            "noprefixroute",
-        ];
-        if address.addr().is_ipv6() {
-            args.push("nodad");
-        }
-        ip(&args).await?;
+        let nodad = if address.addr().is_ipv6() {
+            " nodad"
+        } else {
+            ""
+        };
+        commands.push_str(&format!(
+            "address add {address} dev {} noprefixroute{nodad}\n",
+            interface.name
+        ));
     }
-    ip(&["link", "set", "dev", &interface.name, "up"]).await?;
+    commands.push_str(&format!("link set dev {} up\n", interface.name));
     if interface.manage_routes {
         let mut prefixes: Vec<_> = config
             .peers
@@ -90,19 +89,11 @@ pub async fn create(config: &Config) -> Result<Device> {
         prefixes.sort();
         prefixes.dedup();
         for prefix in prefixes {
-            let family = if prefix.addr().is_ipv4() { "-4" } else { "-6" };
             // 'add' deliberately fails on a conflicting route; never replace host routes.
-            ip(&[
-                family,
-                "route",
-                "add",
-                &prefix.to_string(),
-                "dev",
-                &interface.name,
-            ])
-            .await?;
+            commands.push_str(&format!("route add {prefix} dev {}\n", interface.name));
         }
     }
+    ip_batch(&commands).await?;
     info!(interface = %interface.name, mtu = interface.initial_mtu(), ceiling = interface.mtu, dynamic = interface.dynamic_mtu, "TUN interface ready");
     Ok(Device { inner: device })
 }
@@ -118,18 +109,33 @@ pub async fn create(_config: &Config) -> Result<Device> {
 }
 
 #[cfg(target_os = "linux")]
-async fn ip(args: &[&str]) -> Result<()> {
-    let output = tokio::process::Command::new("ip")
-        .args(args)
-        .output()
-        .await
+async fn ip_batch(commands: &str) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .context("execute ip; install iproute2 and ensure it is on PATH")?;
+    let written = {
+        let mut input = child.stdin.take().expect("ip stdin is piped");
+        input.write_all(commands.as_bytes()).await
+    };
+    // Wait even on a broken pipe so an early batch failure retains its diagnostic.
+    let output = child
+        .wait_with_output()
+        .await
+        .context("wait for ip setup batch")?;
     ensure!(
         output.status.success(),
-        "ip {}: {}",
-        args.join(" "),
+        "ip setup batch: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    written.context("write ip setup batch")?;
     Ok(())
 }
 
@@ -144,6 +150,7 @@ pub async fn pump(
     let mut current_mtu = config.interface.initial_mtu();
     // A full-size buffer lets us detect oversize packets rather than route a truncated one.
     let mut buffer = vec![0; 65536];
+    let mut pending_write: Option<Bytes> = None;
     loop {
         tokio::select! {
             result = mtu_updates.changed(), if config.interface.dynamic_mtu => {
@@ -165,17 +172,24 @@ pub async fn pump(
                 }
                 let packet = &buffer[..size];
                 if let Some(peer) = routes.destination(packet) {
-                    let _ = outgoing.try_send((peer, Bytes::copy_from_slice(packet)));
+                    // Congested packets need no allocation or copy.
+                    if let Ok(permit) = outgoing.try_reserve() {
+                        permit.send((peer, Bytes::copy_from_slice(packet)));
+                    }
                 } else {
                     debug!("dropping packet with no allowed_ips route");
                 }
             }
-            packet = incoming.recv() => {
+            packet = incoming.recv(), if pending_write.is_none() => {
                 let Some((peer, packet)) = packet else { return Ok(()); };
                 if packet.len() <= usize::from(config.interface.mtu) && routes.permits_source(peer, &packet) {
-                    let written = device.send(&packet).await.context("write TUN packet")?;
-                    ensure!(written == packet.len(), "short TUN packet write");
+                    pending_write = Some(packet);
                 }
+            }
+            // Keep polling reads and MTU changes while a nonblocking write waits.
+            result = async { device.send(pending_write.as_ref().unwrap()).await }, if pending_write.is_some() => {
+                let written = result.context("write TUN packet")?;
+                ensure!(written == pending_write.take().unwrap().len(), "short TUN packet write");
             }
         }
     }
