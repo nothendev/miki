@@ -20,7 +20,6 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final int VPN_REQUEST = 10;
@@ -30,7 +29,9 @@ public final class MainActivity extends Activity {
     private TextView status, detail, endpoint, configuration;
     private Button connect, editConfiguration;
     private boolean awaitingConsent;
-    private boolean available = true;
+    private boolean available;
+    private boolean loading;
+    private boolean visible;
     private final Runnable refreshStatus = this::refresh;
 
     @Override public void onCreate(Bundle savedState) {
@@ -86,7 +87,7 @@ public final class MainActivity extends Activity {
         space(page, 24);
 
         page.addView(label("THIS DEVICE", 12, MUTED));
-        endpoint = label("", 13, INK);
+        endpoint = label("Loading identity…", 13, INK);
         endpoint.setTypeface(Typeface.MONOSPACE);
         endpoint.setTextIsSelectable(true);
         endpoint.setPadding(0, dp(8), 0, dp(8));
@@ -110,24 +111,18 @@ public final class MainActivity extends Activity {
         space(page, 12);
         page.addView(label("Edit addresses, peers and relays in the form, or switch to Raw TOML. Only configured peer routes use the VPN.", 13, MUTED));
 
-        try {
-            Native.initialize(getApplicationContext());
-            endpoint.setText(Native.identity(Profile.keyPath(this)));
-            updateConfiguration();
-        } catch (Exception | LinkageError error) {
-            available = false;
-            showError(error);
-        }
         refresh();
     }
 
     @Override protected void onStart() {
         super.onStart();
+        visible = true;
         MikiVpnService.observers.add(refreshStatus);
         updateConfiguration();
         refresh();
     }
     @Override protected void onStop() {
+        visible = false;
         MikiVpnService.observers.remove(refreshStatus);
         super.onStop();
     }
@@ -136,29 +131,24 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
     }
 
-    private JSONObject savedConfiguration() {
-        try {
-            String text = Profile.load(this);
-            JSONObject spec = new JSONObject(Native.prepare(text, Profile.keyPath(this)));
-            return spec;
-        } catch (Exception | LinkageError error) { showError(error); return null; }
-    }
-
     private void connect() {
-        JSONObject spec = savedConfiguration();
-        if (spec == null) return;
-        if (spec.optInt("peers") == 0) {
-            showError(new IllegalStateException("Open Edit configuration and add a peer with a public endpoint ID and allowed IP prefixes."));
-            return;
-        }
-        try {
-            Intent permission = VpnService.prepare(this);
-            if (permission != null) {
-                awaitingConsent = true;
-                refresh();
-                startActivityForResult(permission, VPN_REQUEST);
-            } else startTunnel();
-        } catch (Exception error) { awaitingConsent = false; refresh(); showError(error); }
+        if (loading) return;
+        loading = true; refresh();
+        Profile.submit(this, () -> Profile.prepare(getApplicationContext()), prepared -> {
+            loading = false; refresh();
+            if (!visible || MikiVpnService.state != MikiVpnService.State.DISCONNECTED) return;
+            if (prepared.spec().optInt("peers") == 0) {
+                showError(new IllegalStateException("Open Edit configuration and add a peer with a public endpoint ID and allowed IP prefixes."));
+                return;
+            }
+            try {
+                Intent permission = VpnService.prepare(this);
+                if (permission != null) {
+                    awaitingConsent = true; refresh();
+                    startActivityForResult(permission, VPN_REQUEST);
+                } else startTunnel();
+            } catch (Exception error) { awaitingConsent = false; refresh(); showError(error); }
+        }, error -> { loading = false; refresh(); showError(error); });
     }
 
     private void startTunnel() {
@@ -182,14 +172,25 @@ public final class MainActivity extends Activity {
     }
 
     private void updateConfiguration() {
-        if (!available) return;
-        try {
-            JSONObject spec = new JSONObject(Native.prepare(Profile.load(this), Profile.keyPath(this)));
-            org.json.JSONArray addresses = spec.getJSONArray("addresses");
-            java.util.List<String> lines = new java.util.ArrayList<>();
-            for (int index = 0; index < addresses.length(); index++) lines.add(addresses.getString(index));
-            configuration.setText(String.join(" · ", lines) + "\n" + spec.getInt("peers") + " peer(s) · MTU " + spec.getInt("mtu"));
-        } catch (Exception | LinkageError error) { configuration.setText("Open the editor to configure your tunnel."); }
+        if (loading) return;
+        loading = true; refresh();
+        Profile.submit(this, () -> {
+            String id = Profile.identity(getApplicationContext());
+            try { return Profile.prepare(getApplicationContext()); }
+            catch (Exception error) {
+                return new Profile.Prepared(id, null, "Open the editor to configure your tunnel.");
+            }
+        }, prepared -> {
+            loading = false; available = true;
+            endpoint.setText(prepared.endpoint());
+            configuration.setText(prepared.summary());
+            refresh();
+        }, error -> {
+            loading = false;
+            available = false;
+            configuration.setText("Open the editor to configure your tunnel.");
+            refresh(); showError(error);
+        });
     }
 
     private void refresh() {
@@ -203,8 +204,8 @@ public final class MainActivity extends Activity {
         });
         detail.setText(awaitingConsent ? "Waiting for VPN permission…" : MikiVpnService.detail);
         connect.setText(idle ? "Connect" : state == MikiVpnService.State.STOPPING ? "Disconnecting…" : "Disconnect");
-        connect.setEnabled(available && !awaitingConsent && state != MikiVpnService.State.STOPPING);
-        editConfiguration.setEnabled(available && idle);
+        connect.setEnabled(available && (!loading || !idle) && !awaitingConsent && state != MikiVpnService.State.STOPPING);
+        editConfiguration.setEnabled(available && idle && !loading);
     }
 
     private void showError(Throwable error) {

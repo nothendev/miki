@@ -11,7 +11,8 @@ final class Native {
     static native long createSession();
     static native void stop(long session);
     static native void releaseSession(long session);
-    static native void networkChanged(long session);
+    static native void networkChanged(long session, boolean online);
+    static native String stats(long session);
     // Borrows fd for the duration of this blocking call. The Java worker closes it.
     static native void run(long session, String configuration, String privateKeyPath,
                            int fd, MikiVpnService service);

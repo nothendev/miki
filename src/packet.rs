@@ -17,12 +17,44 @@ enum OutboundStorage {
 }
 
 impl OutboundPacket {
+    /// Read one extra byte so a truncated oversize TUN packet is still rejected.
+    /// Spare capacity accommodates a second framing header without reallocating.
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn read_buffer(mtu: u16) -> BytesMut {
+        let length = wire::HEADER_LEN + usize::from(mtu) + 1;
+        let mut buffer = BytesMut::with_capacity(length + wire::HEADER_LEN);
+        buffer.resize(length, 0);
+        buffer
+    }
+
+    /// On failure the read buffer remains reusable; on success its allocation
+    /// follows the packet through the channel and into QUIC.
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn take_read_buffer(
+        buffer: &mut BytesMut,
+        size: usize,
+        routes: &Routes,
+        mtu: u16,
+    ) -> Option<Self> {
+        if size > usize::from(mtu) {
+            return None;
+        }
+        let peer = routes.destination(buffer.get(wire::HEADER_LEN..wire::HEADER_LEN + size)?)?;
+        let mut frame = std::mem::take(buffer);
+        frame.truncate(wire::HEADER_LEN + size);
+        Some(Self {
+            peer,
+            storage: OutboundStorage::Framed(frame),
+        })
+    }
+
+    #[cfg(any(windows, test))]
     pub(crate) fn new(packet: &[u8], routes: &Routes, mtu: u16) -> Option<Self> {
         if packet.len() > usize::from(mtu) {
             return None;
         }
         let peer = routes.destination(packet)?;
-        let mut frame = BytesMut::with_capacity(wire::HEADER_LEN + packet.len());
+        let mut frame = BytesMut::with_capacity(2 * wire::HEADER_LEN + packet.len());
         frame.resize(wire::HEADER_LEN, 0);
         frame.extend_from_slice(packet);
         Some(Self {
@@ -209,6 +241,26 @@ mod tests {
             .unwrap();
         source[20] = 0;
         assert_eq!(received.as_ref(), source);
+    }
+
+    #[test]
+    fn tun_buffer_moves_into_fragments_and_failed_validation_keeps_it_reusable() {
+        let routes = routes();
+        let mut buffer = OutboundPacket::read_buffer(1500);
+        let allocation = buffer.as_ptr();
+        assert!(OutboundPacket::take_read_buffer(&mut buffer, 1501, &routes, 1500).is_none());
+        assert!(OutboundPacket::take_read_buffer(&mut buffer, 40, &routes, 1500).is_none());
+        assert_eq!(buffer.as_ptr(), allocation);
+
+        let source = ipv4([10, 0, 0, 1], [10, 0, 0, 2], 1500);
+        buffer[wire::HEADER_LEN..wire::HEADER_LEN + source.len()].copy_from_slice(&source);
+        let packet = OutboundPacket::take_read_buffer(&mut buffer, 1500, &routes, 1500).unwrap();
+        assert!(buffer.is_empty());
+        let mut frames = Vec::new();
+        packet.into_frames(9, 1200, &mut frames).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].as_ptr(), allocation);
+        assert_eq!(frames, wire::fragment(&source, 9, 1200).unwrap());
     }
 
     #[test]

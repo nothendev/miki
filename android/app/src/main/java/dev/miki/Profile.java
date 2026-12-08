@@ -1,6 +1,9 @@
 package dev.miki;
 
 import android.content.Context;
+import android.app.Activity;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.AtomicFile;
 import java.io.File;
 import java.io.ByteArrayOutputStream;
@@ -9,9 +12,59 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import org.json.JSONObject;
 
 final class Profile {
     static final int MAX_BYTES = 512 * 1024;
+    private static final ExecutorService IO = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "miki-profile");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile Prepared cached;
+    private static String endpoint;
+
+    interface Work<T> { T run() throws Exception; }
+
+    static <T> void submit(Activity owner, Work<T> work, Consumer<T> success, Consumer<Throwable> failure) {
+        IO.execute(() -> {
+            try {
+                T result = work.run();
+                MAIN.post(() -> { if (!owner.isDestroyed() && !owner.isFinishing()) success.accept(result); });
+            } catch (Exception | LinkageError error) {
+                MAIN.post(() -> { if (!owner.isDestroyed() && !owner.isFinishing()) failure.accept(error); });
+            }
+        });
+    }
+
+    record Prepared(String endpoint, JSONObject spec, String summary) {}
+
+    static String identity(Context context) {
+        if (endpoint == null) {
+            Native.initialize(context.getApplicationContext());
+            endpoint = Native.identity(keyPath(context));
+        }
+        return endpoint;
+    }
+
+    /** Called on IO. Only a successful profile save invalidates this summary. */
+    static Prepared prepare(Context context) throws Exception {
+        Prepared result = cached;
+        if (result != null) return result;
+        String endpoint = identity(context);
+        JSONObject spec = new JSONObject(Native.prepare(load(context), keyPath(context)));
+        org.json.JSONArray addresses = spec.getJSONArray("addresses");
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        for (int index = 0; index < addresses.length(); index++) lines.add(addresses.getString(index));
+        result = new Prepared(endpoint, spec, String.join(" · ", lines) + "\n"
+                + spec.getInt("peers") + " peer(s) · MTU " + spec.getInt("mtu"));
+        cached = result;
+        return result;
+    }
 
     static String keyPath(Context context) {
         return new File(context.getNoBackupFilesDir(), "miki.key").getAbsolutePath();
@@ -52,6 +105,7 @@ final class Profile {
             output = file.startWrite();
             output.write(data);
             file.finishWrite(output);
+            cached = null;
         } catch (IOException error) {
             if (output != null) file.failWrite(output);
             throw error;

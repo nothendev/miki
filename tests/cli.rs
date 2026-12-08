@@ -4,6 +4,44 @@ fn miki() -> Command {
     Command::new(env!("CARGO_BIN_EXE_miki"))
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn quick_creates_and_reuses_an_identity_without_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = iroh::SecretKey::from_bytes(&[42; 32]).public().to_string();
+    let quick = |local: &str, peer: &str| {
+        miki()
+            .args(["quick", local, &remote, peer])
+            .current_dir(dir.path())
+            // Make startup stop at the Linux interface setup without needing privileges.
+            .env("PATH", dir.path())
+            .output()
+            .unwrap()
+    };
+
+    let first = quick("10.42.0.1", "10.42.0.2");
+    assert!(!first.status.success());
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(stderr.contains("execute ip"), "{stderr}");
+    let key_path = dir.path().join("miki.key");
+    let key = miki::identity::load(&key_path).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&first.stdout).trim(),
+        format!("Endpoint ID: {}", key.public())
+    );
+    assert!(!dir.path().join("miki.toml").exists());
+
+    let second = quick("fd42::1/128", "fd42::2");
+    assert!(!second.status.success());
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("execute ip"), "{stderr}");
+    assert_eq!(first.stdout, second.stdout);
+    assert_eq!(
+        key.to_bytes(),
+        miki::identity::load(&key_path).unwrap().to_bytes()
+    );
+}
+
 #[test]
 fn init_check_id_and_no_overwrite_work_from_another_directory() {
     let dir = tempfile::tempdir().unwrap();

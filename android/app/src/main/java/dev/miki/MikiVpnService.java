@@ -20,6 +20,8 @@ import android.system.OsConstants;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 public final class MikiVpnService extends VpnService {
@@ -41,11 +43,7 @@ public final class MikiVpnService extends VpnService {
     private volatile boolean stopping;
     private boolean destroyed;
     private boolean monitoring;
-    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
-        @Override public void onAvailable(Network network) { Native.networkChanged(session); }
-        @Override public void onLost(Network network) { Native.networkChanged(session); }
-        @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) { Native.networkChanged(session); }
-    };
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -76,9 +74,29 @@ public final class MikiVpnService extends VpnService {
             Native.initialize(getApplicationContext());
             session = Native.createSession();
             currentSession = session;
+            // Callbacks use the main handler and capture this session. A queued
+            // callback from an old registration cannot affect a new tunnel.
+            long monitoredSession = session;
+            Map<Network, LinkProperties> networks = new HashMap<>();
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                private void changed() {
+                    Native.networkChanged(monitoredSession, !networks.isEmpty());
+                }
+                @Override public void onAvailable(Network network) {
+                    // Android 8+ follows this with link properties. Publish the
+                    // complete state once, avoiding an immediate dial restart.
+                    networks.put(network, null);
+                }
+                @Override public void onLost(Network network) {
+                    networks.remove(network); changed();
+                }
+                @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                    if (!properties.equals(networks.put(network, properties))) changed();
+                }
+            };
             getSystemService(ConnectivityManager.class).registerNetworkCallback(
                     new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback);
+                            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback, main);
             monitoring = true;
             update(State.CONNECTING, "Opening secure transport…");
             worker = new Thread(this::runTunnel, "miki-vpn");
@@ -122,7 +140,9 @@ public final class MikiVpnService extends VpnService {
         } catch (Exception | LinkageError error) {
             failure = message(error);
         } finally {
-            Native.releaseSession(session);
+            try { android.util.Log.d("miki", "Tunnel counters: " + Native.stats(session)); }
+            catch (Exception | LinkageError ignored) { /* Diagnostics must not prevent cleanup. */ }
+            finally { Native.releaseSession(session); }
             String result = failure;
             main.post(() -> {
                 worker = null;

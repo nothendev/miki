@@ -98,13 +98,35 @@ pub(crate) fn fragment_owned_into(
         frames.push(frame.freeze());
         Ok(())
     } else {
-        fragment_into(&frame[HEADER_LEN..], id, max_datagram, frames)
+        let total = frame.len() - HEADER_LEN;
+        let payload = max_datagram - HEADER_LEN;
+        let count = total.div_ceil(payload);
+        // Insert the additional headers backwards so unread payload is never
+        // overwritten. Reuse the TUN allocation instead of copying to a second one.
+        frame.resize(total + count * HEADER_LEN, 0);
+        for index in (0..count).rev() {
+            let source = HEADER_LEN + index * payload;
+            let start = index * max_datagram;
+            let length = payload.min(total - index * payload);
+            frame.copy_within(source..source + length, start + HEADER_LEN);
+            frame[start..start + 8].copy_from_slice(&id.to_be_bytes());
+            frame[start + 8..start + 10].copy_from_slice(&(total as u16).to_be_bytes());
+            frame[start + 10..start + 12]
+                .copy_from_slice(&((index * payload) as u16).to_be_bytes());
+        }
+        frames.reserve(count);
+        let mut frame = frame.freeze();
+        for _ in 1..count {
+            frames.push(frame.split_to(max_datagram));
+        }
+        frames.push(frame);
+        Ok(())
     }
 }
 
 struct Partial {
     data: Vec<u8>,
-    seen: Vec<u64>,
+    seen: Box<[u64]>,
     filled: usize,
     created: Instant,
 }
@@ -145,6 +167,9 @@ pub struct Reassembler {
     packets: HashMap<u64, Partial>,
     mtu: usize,
     next_expiration: Option<Instant>,
+    // Coverage metadata is not handed to the consumer, so it can be recycled
+    // immediately even while the completed payload is still queued for TUN.
+    coverage: Vec<Box<[u64]>>,
 }
 
 enum Assembled {
@@ -158,6 +183,7 @@ impl Reassembler {
             packets: HashMap::new(),
             mtu: usize::from(mtu).min(MAX_PACKET),
             next_expiration: None,
+            coverage: Vec::new(),
         }
     }
 
@@ -188,13 +214,23 @@ impl Reassembler {
         if self.next_expiration.is_none_or(|deadline| now < deadline) {
             return;
         }
-        self.packets
-            .retain(|_, p| now.saturating_duration_since(p.created) < TIMEOUT);
+        let coverage = &mut self.coverage;
+        self.packets.retain(|_, p| {
+            if now.saturating_duration_since(p.created) < TIMEOUT {
+                true
+            } else {
+                coverage.push(std::mem::take(&mut p.seen));
+                false
+            }
+        });
         self.next_expiration = self.packets.values().map(|p| p.created + TIMEOUT).min();
     }
 
     fn remove(&mut self, id: u64) -> Option<Partial> {
-        let packet = self.packets.remove(&id);
+        let mut packet = self.packets.remove(&id);
+        if let Some(packet) = &mut packet {
+            self.coverage.push(std::mem::take(&mut packet.seen));
+        }
         if self.packets.is_empty() {
             self.next_expiration = None;
         }
@@ -233,11 +269,18 @@ impl Reassembler {
                     .map_or(deadline, |old| old.min(deadline)),
             );
         }
-        let packet = self.packets.entry(id).or_insert_with(|| Partial {
-            data: vec![0; total],
-            seen: vec![0; total.div_ceil(64)],
-            filled: 0,
-            created: now,
+        let packet = self.packets.entry(id).or_insert_with(|| {
+            let mut seen = self
+                .coverage
+                .pop()
+                .unwrap_or_else(|| vec![0; self.mtu.div_ceil(64)].into_boxed_slice());
+            seen.fill(0);
+            Partial {
+                data: vec![0; total],
+                seen,
+                filled: 0,
+                created: now,
+            }
         });
         if packet.data.len() != total {
             self.remove(id);
@@ -263,19 +306,18 @@ mod tests {
 
     #[test]
     fn owned_framing_matches_existing_wire_format_at_fragment_boundaries() {
-        for size in [1, 24, 63, 64, 65, 1280, 3000, 9000] {
+        for size in [1usize, 24, 63, 64, 65, 1280, 3000, 9000] {
             let packet: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
             for limit in [HEADER_LEN + 1, 24, 1100, 1292, 1400, usize::MAX] {
-                let mut buffer = BytesMut::with_capacity(HEADER_LEN + size);
+                let mut buffer =
+                    BytesMut::with_capacity(size + size.div_ceil(limit - HEADER_LEN) * HEADER_LEN);
                 buffer.resize(HEADER_LEN, 0xff);
                 buffer.extend_from_slice(&packet);
                 let allocation = buffer.as_ptr();
                 let mut frames = Vec::new();
                 fragment_owned_into(buffer, u64::MAX, limit, &mut frames).unwrap();
                 assert_eq!(frames, fragment(&packet, u64::MAX, limit).unwrap());
-                if frames.len() == 1 {
-                    assert_eq!(frames[0].as_ptr(), allocation);
-                }
+                assert_eq!(frames[0].as_ptr(), allocation);
             }
         }
         for length in [0, HEADER_LEN, MAX_PACKET + HEADER_LEN + 1] {
@@ -289,6 +331,44 @@ mod tests {
     }
 
     #[test]
+    fn reassembly_recycles_and_clears_coverage_after_completion_expiry_and_conflicts() {
+        let mut assembler = Reassembler::new(9000);
+        let now = Instant::now();
+        let source = vec![42; 1500];
+        let frames = fragment(&source, 1, 1200).unwrap();
+        assert!(assembler.push(&frames[0], now).is_none());
+        let allocation = assembler.packets[&1].seen.as_ptr();
+        assert_eq!(assembler.push(&frames[1], now).unwrap().as_ref(), source);
+        assert_eq!(assembler.coverage.len(), 1);
+
+        let frames = fragment(&vec![7; 9000], 2, 1200).unwrap();
+        assert!(assembler.push(&frames[0], now).is_none());
+        assert_eq!(assembler.packets[&2].seen.as_ptr(), allocation);
+        assert_eq!(assembler.packets[&2].filled, 1200 - HEADER_LEN);
+        assembler.expire(now + TIMEOUT);
+        assert_eq!(assembler.coverage.len(), 1);
+        assert!(assembler.packets.is_empty());
+
+        let later = now + TIMEOUT;
+        assert!(assembler.push(&frames[0], later).is_none());
+        let mut conflict = frames[0].to_vec();
+        conflict[HEADER_LEN] ^= 1;
+        assert!(assembler.push(&conflict, later).is_none());
+        assert_eq!(assembler.coverage.len(), 1);
+        assert!(assembler.packets.is_empty());
+        for frame in &frames[..frames.len() - 1] {
+            assert!(assembler.push(frame, later).is_none());
+        }
+        assert_eq!(
+            assembler
+                .push(frames.last().unwrap(), later)
+                .unwrap()
+                .as_ref(),
+            vec![7; 9000]
+        );
+    }
+
+    #[test]
     fn bitmap_coverage_matches_byte_reference_with_overlaps_and_conflicts() {
         let mut seed = 42u64;
         let mut random = || {
@@ -299,7 +379,7 @@ mod tests {
             let source: Vec<_> = (0..total).map(|i| (i % 251) as u8).collect();
             let mut partial = Partial {
                 data: vec![0; total],
-                seen: vec![0; total.div_ceil(64)],
+                seen: vec![0; total.div_ceil(64)].into_boxed_slice(),
                 filled: 0,
                 created: Instant::now(),
             };

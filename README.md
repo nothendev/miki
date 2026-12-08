@@ -179,6 +179,28 @@ thread, copies accepted packets directly into frame storage, and joins on
 shutdown. Full application queues and full Wintun send rings drop packets;
 shutdown logs report queue, invalid-packet, and ring drop counts.
 
+### Quick tunnel
+
+For a single peer, run `miki quick` with your tunnel IP, the peer's public
+endpoint ID, and the peer's tunnel IP. If both machines are new, run
+`miki keygen` in the working directory on each machine and exchange the printed
+IDs before starting the tunnel.
+
+```sh
+# On Alice
+sudo miki quick 10.42.0.1 "$BOB_ID" 10.42.0.2
+# On Bob
+sudo miki quick 10.42.0.2 "$ALICE_ID" 10.42.0.1
+```
+
+On Windows, run `miki.exe quick` from an Administrator terminal. The command
+creates `miki0`, installs a host route to the peer's tunnel IP, and uses Iroh's
+default discovery and relays. Quick mode prints your public endpoint ID and
+creates `./miki.key` if needed. Later runs from the same directory reuse that
+identity. Quick mode requires no TOML file.
+
+### Tunnel with a configuration file
+
 On Alice's machine:
 
 ```sh
@@ -500,11 +522,13 @@ on a reliable QUIC byte stream.
 Iroh's path estimates change. `mtu` is the ceiling (1500 by default; 1280–9000 is
 supported). The effective MTU is the minimum across connected peers of the current
 QUIC datagram limit minus the 12-byte miki header, the peer's advertised receive
-limit, and the local ceiling. Path limits are sampled every second and peer limits
-are updated on receipt; disconnected peers do not constrain connected ones. With
+limit, and the local ceiling. With dynamic MTU enabled, path limits are sampled
+every second and peer limits are updated on receipt; disconnected peers do not
+constrain connected ones. With
 no live peers or before a peer announces its limit, miki uses 1280. Peer receive
-limits are announced at connection time and repeated every second to tolerate
-lost control datagrams. These announcements stay on authenticated connections and
+limits are announced at connection time, retried after 1, 3, and 7 seconds, then
+refreshed every 60 seconds to tolerate lost control datagrams without continuous
+one-second idle traffic. These announcements stay on authenticated connections and
 are ignored by older versions. When a peer does not announce a limit, the new
 node's dynamic MTU stays at the conservative 1280.
 
@@ -515,6 +539,22 @@ configured ceiling so an MTU change does not truncate packets in flight. Changes
 are logged as `TUN MTU updated`. Set `dynamic_mtu = false` to use exactly `mtu`
 throughout the connection. Existing explicit `mtu = 1280` configurations retain
 that ceiling; increase it to let dynamic MTU grow.
+
+On Android, outgoing packets retain their TUN read allocation through framing;
+fragmentation inserts additional headers in that allocation, growing it only when
+necessary. Reassembly reuses coverage metadata, and incoming TUN writes drain at
+most 32 queued packets per turn. Dialing pauses while no underlying network is
+available, resumes on network changes, and uses jittered exponential retries up
+to five minutes for unreachable peers. Established connections remain available
+for Iroh to migrate across networks.
+
+At disconnect, Android writes a `miki` debug log entry with session queue counters:
+accepted packets, queue-full drops, observed queue high-water marks, fragmented
+outbound packets, submitted data frames, and failed send calls. These contain
+no packet payloads or configuration credentials. The existing application queue
+and QUIC buffer limits are unchanged pending device measurements. Desktop builds
+emit the same summary through debug tracing (outbound queue counters currently
+cover the Linux/Android TUN pump).
 
 ```sh
 miki id --config miki.toml          # print this node's public identity

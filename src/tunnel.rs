@@ -5,6 +5,8 @@ use anyhow::ensure;
 use anyhow::{Context, Result};
 #[cfg(not(windows))]
 use bytes::Bytes;
+#[cfg(not(windows))]
+use std::collections::VecDeque;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 #[cfg(not(windows))]
@@ -53,20 +55,31 @@ impl std::ops::DerefMut for Device {
 /// Run the local interface and transport using private, validated packet channels.
 /// Cancelling this future stops its transport task and its Windows reader.
 pub async fn run(device: &mut Device, config: &Config, endpoint: iroh::Endpoint) -> Result<()> {
+    run_with_options(device, config, endpoint, transport::RunOptions::default()).await
+}
+
+pub(crate) async fn run_with_options(
+    device: &mut Device,
+    config: &Config,
+    endpoint: iroh::Endpoint,
+    mut options: transport::RunOptions,
+) -> Result<()> {
     let (out_tx, out_rx) = mpsc::channel::<OutboundPacket>(transport::QUEUE_SIZE);
     let (in_tx, in_rx) = mpsc::channel::<InboundPacket>(transport::QUEUE_SIZE);
     let (mtu_tx, mtu_rx) = watch::channel(config.interface.initial_mtu());
     let mut tasks = JoinSet::new();
+    options.mtu_updates = config.interface.dynamic_mtu.then_some(mtu_tx);
+    let stats = options.stats.clone();
     tasks.spawn(transport::run_inner(
         endpoint,
         config.peers.clone(),
         config.interface.mtu,
         out_rx,
         in_tx,
-        config.interface.dynamic_mtu.then_some(mtu_tx),
+        options,
     ));
     let result = tokio::select! {
-        result = pump_inner(device, config, out_tx, in_rx, mtu_rx) => result,
+        result = pump_inner(device, config, out_tx, in_rx, mtu_rx, stats) => result,
         result = tasks.join_next() => result.expect("transport task exists").context("transport task failed").and_then(|result| result),
     };
     tasks.shutdown().await;
@@ -189,7 +202,15 @@ pub async fn pump(
     incoming: mpsc::Receiver<Packet>,
     mtu_updates: watch::Receiver<u16>,
 ) -> Result<()> {
-    pump_inner(device, config, outgoing, incoming, mtu_updates).await
+    pump_inner(
+        device,
+        config,
+        outgoing,
+        incoming,
+        mtu_updates,
+        Default::default(),
+    )
+    .await
 }
 
 async fn pump_inner<O, I>(
@@ -198,6 +219,7 @@ async fn pump_inner<O, I>(
     outgoing: mpsc::Sender<O>,
     incoming: mpsc::Receiver<I>,
     mtu_updates: watch::Receiver<u16>,
+    stats: Arc<crate::stats::Stats>,
 ) -> Result<()>
 where
     O: From<OutboundPacket> + Send + 'static,
@@ -205,16 +227,20 @@ where
 {
     let routes = Arc::new(Routes::new(&config.peers));
     #[cfg(windows)]
-    return windows::pump(device, config, outgoing, incoming, mtu_updates, routes).await;
+    {
+        let _ = stats;
+        return windows::pump(device, config, outgoing, incoming, mtu_updates, routes).await;
+    }
 
     #[cfg(not(windows))]
     {
         let mut incoming = incoming;
         let mut mtu_updates = mtu_updates;
         let mut current_mtu = config.interface.initial_mtu();
-        // A full-size buffer lets us detect oversize packets rather than route a truncated one.
-        let mut buffer = vec![0; 65536];
-        let mut pending_write: Option<Bytes> = None;
+        let mut buffer = OutboundPacket::read_buffer(config.interface.mtu);
+        const WRITE_BATCH: usize = 32;
+        let mut incoming_batch = Vec::with_capacity(WRITE_BATCH);
+        let mut pending_write: VecDeque<Bytes> = VecDeque::with_capacity(WRITE_BATCH);
         loop {
             tokio::select! {
                 result = mtu_updates.changed(), if config.interface.dynamic_mtu => {
@@ -227,7 +253,7 @@ where
                         current_mtu = mtu;
                     }
                 }
-                read = device.recv(&mut buffer) => {
+                read = device.recv(&mut buffer[crate::wire::HEADER_LEN..]) => {
                     let size = read.context("read TUN packet")?;
                     ensure!(size != 0, "TUN interface closed");
                     if size > usize::from(config.interface.mtu) {
@@ -235,26 +261,124 @@ where
                         continue;
                     }
                     // Congested packets need no allocation, copy, or route lookup.
-                    if let Ok(permit) = outgoing.try_reserve() {
-                        if let Some(packet) = OutboundPacket::new(&buffer[..size], &routes, config.interface.mtu) {
-                            permit.send(packet.into());
-                        } else {
-                            debug!("dropping invalid packet or packet with no allowed_ips route");
+                    match outgoing.try_reserve() {
+                        Ok(permit) => {
+                            if let Some(packet) = OutboundPacket::take_read_buffer(&mut buffer, size, &routes, config.interface.mtu) {
+                                stats.outbound.accepted(outgoing.max_capacity() - outgoing.capacity());
+                                permit.send(packet.into());
+                                buffer = OutboundPacket::read_buffer(config.interface.mtu);
+                            } else {
+                                debug!("dropping invalid packet or packet with no allowed_ips route");
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => stats.outbound.dropped(),
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                    }
+                }
+                count = incoming.recv_many(&mut incoming_batch, WRITE_BATCH), if pending_write.is_empty() => {
+                    if count == 0 { return Ok(()); }
+                    for packet in incoming_batch.drain(..) {
+                        if let Some(packet) = packet.validate(&routes, config.interface.mtu) {
+                            pending_write.push_back(packet.into_bytes());
                         }
                     }
                 }
-                packet = incoming.recv(), if pending_write.is_none() => {
-                    let Some(packet) = packet else { return Ok(()); };
-                    if let Some(packet) = packet.validate(&routes, config.interface.mtu) {
-                        pending_write = Some(packet.into_bytes());
-                    }
-                }
-                // Keep polling reads and MTU changes while a nonblocking write waits.
-                result = async { device.send(pending_write.as_ref().unwrap()).await }, if pending_write.is_some() => {
-                    let written = result.context("write TUN packet")?;
-                    ensure!(written == pending_write.take().unwrap().len(), "short TUN packet write");
+                // At most 32 immediately writable packets per turn. If a write
+                // blocks, reads, MTU changes and cancellation remain pollable;
+                // completed writes have already been removed and are never replayed.
+                result = write_batch(&*device, &mut pending_write), if !pending_write.is_empty() => {
+                    result?;
                 }
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+trait PacketSink {
+    async fn send_packet(&self, packet: &[u8]) -> std::io::Result<usize>;
+}
+
+#[cfg(not(windows))]
+impl PacketSink for Device {
+    async fn send_packet(&self, packet: &[u8]) -> std::io::Result<usize> {
+        self.send(packet).await
+    }
+}
+
+#[cfg(not(windows))]
+async fn write_batch(sink: &impl PacketSink, pending: &mut VecDeque<Bytes>) -> Result<()> {
+    while let Some(packet) = pending.front() {
+        let written = sink.send_packet(packet).await.context("write TUN packet")?;
+        ensure!(written == packet.len(), "short TUN packet write");
+        pending.pop_front();
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::sync::Semaphore;
+
+    struct Sink {
+        permits: Semaphore,
+        packets: Mutex<Vec<Vec<u8>>>,
+        short: bool,
+    }
+
+    impl PacketSink for Sink {
+        async fn send_packet(&self, packet: &[u8]) -> std::io::Result<usize> {
+            self.permits.acquire().await.unwrap().forget();
+            self.packets.lock().unwrap().push(packet.to_vec());
+            Ok(packet.len() - usize::from(self.short))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_blocked_write_batch_does_not_replay_completed_packets() {
+        let sink = Sink {
+            permits: Semaphore::new(1),
+            packets: Mutex::default(),
+            short: false,
+        };
+        let mut pending = VecDeque::from([
+            Bytes::from_static(b"first"),
+            Bytes::from_static(b"second"),
+            Bytes::from_static(b"third"),
+        ]);
+        tokio::select! {
+            biased;
+            result = write_batch(&sink, &mut pending) => panic!("write should block: {result:?}"),
+            _ = tokio::task::yield_now() => {},
+        }
+        assert_eq!(pending.len(), 2);
+        sink.permits.add_permits(2);
+        write_batch(&sink, &mut pending).await.unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(
+            *sink.packets.lock().unwrap(),
+            [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn short_packet_writes_stop_the_batch() {
+        let sink = Sink {
+            permits: Semaphore::new(2),
+            packets: Mutex::default(),
+            short: true,
+        };
+        let mut pending =
+            VecDeque::from([Bytes::from_static(b"first"), Bytes::from_static(b"second")]);
+        assert!(
+            write_batch(&sink, &mut pending)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("short TUN")
+        );
+        assert_eq!(sink.packets.lock().unwrap().len(), 1);
     }
 }

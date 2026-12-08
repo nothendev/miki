@@ -31,7 +31,8 @@ public final class ConfigEditorActivity extends Activity {
     private Button formTab, rawTab, save, importFile;
     private String initialText, formBase;
     private boolean formMode;
-    private boolean importing;
+    private boolean busy;
+    private Draft retainedDraft;
     private final Runnable refreshStatus = this::refresh;
 
     @Override public void onCreate(Bundle saved) {
@@ -96,23 +97,36 @@ public final class ConfigEditorActivity extends Activity {
         footer.addView(importFile, new LinearLayout.LayoutParams(0, -2, 1));
         footer.addView(save, new LinearLayout.LayoutParams(0, -2, 1)); root.addView(footer);
 
-        try {
-            Draft draft = (Draft) getLastNonConfigurationInstance();
-            initialText = draft == null ? Profile.load(this) : draft.initialText;
-            raw.setText(draft == null ? initialText : draft.rawText);
+        Draft draft = (Draft) getLastNonConfigurationInstance();
+        retainedDraft = draft;
+        boolean openForm = draft == null ? saved == null || saved.getBoolean("formMode", true) : draft.formMode;
+        work(() -> {
+            Native.initialize(getApplicationContext());
+            String initial = draft == null ? Profile.load(getApplicationContext()) : draft.initialText;
+            String text = draft == null ? initial : draft.rawText;
+            String base = draft != null && draft.formMode ? draft.formBase : text;
+            // A malformed profile still opens in Raw TOML so it can be repaired.
+            JSONObject model = null;
+            if (openForm) {
+                try { model = new JSONObject(Native.configJson(base)); }
+                catch (Exception error) { /* keep the raw editor accessible */ }
+            }
+            return new Loaded(initial, text, base, model);
+        }, loaded -> {
+            initialText = loaded.initial;
+            retainedDraft = null;
+            raw.setText(loaded.text);
             formMode = false;
-            if (draft != null && draft.formMode) {
-                loadForm(draft.formBase, new JSONObject(draft.snapshot));
-                formScroll.post(() -> formScroll.scrollTo(0, draft.formScroll));
-            } else if (draft == null && (saved == null || saved.getBoolean("formMode", true))) {
-                showForm();
+            if (loaded.model != null) {
+                loadForm(loaded.base, loaded.model, draft == null ? null : draft.snapshot);
+                if (draft != null) formScroll.post(() -> formScroll.scrollTo(0, draft.formScroll));
             }
             if (draft != null) raw.post(() -> {
                 raw.setSelection(Math.min(draft.selection, raw.length()));
                 raw.scrollTo(draft.rawX, draft.rawY);
             });
             updateTabs(); root.requestFocus();
-        } catch (Exception | LinkageError error) { showError(error); }
+        });
     }
 
     @Override protected void onStart() { super.onStart(); MikiVpnService.observers.add(refreshStatus); refresh(); }
@@ -121,47 +135,74 @@ public final class ConfigEditorActivity extends Activity {
         state.putBoolean("formMode", formMode); super.onSaveInstanceState(state);
     }
     @Override public Object onRetainNonConfigurationInstance() {
+        if (initialText == null) return retainedDraft;
         try {
             return new Draft(initialText, raw.getText().toString(), formBase, formMode,
-                    form == null ? "{}" : form.snapshot().toString(), Math.max(0, raw.getSelectionStart()),
+                    form == null ? new JSONObject() : form.snapshot(), Math.max(0, raw.getSelectionStart()),
                     raw.getScrollX(), raw.getScrollY(), formScroll.getScrollY());
         } catch (Exception error) { return null; }
     }
     private record Draft(String initialText, String rawText, String formBase, boolean formMode,
-                         String snapshot, int selection, int rawX, int rawY, int formScroll) {}
+                         JSONObject snapshot, int selection, int rawX, int rawY, int formScroll) {}
+    private record Loaded(String initial, String text, String base, JSONObject model) {}
 
-    private void loadForm(String text, JSONObject snapshot) throws Exception {
-        ConfigForm next = new ConfigForm(this, new JSONObject(Native.configJson(text)), snapshot);
+    private interface Apply<T> { void run(T value) throws Exception; }
+
+    private <T> void work(Profile.Work<T> task, Apply<T> apply) {
+        busy = true; refresh();
+        Profile.submit(this, task, result -> {
+            busy = false;
+            try { apply.run(result); }
+            catch (Exception | LinkageError error) { showError(error); }
+            refresh();
+        }, error -> { busy = false; refresh(); showError(error); });
+    }
+
+    private void loadForm(String text, JSONObject model, JSONObject snapshot) throws Exception {
+        ConfigForm next = new ConfigForm(this, model, snapshot);
         formBase = text; form = next;
         formScroll.removeAllViews(); formScroll.addView(next);
         formMode = true; updateTabs();
     }
     private void showForm() {
-        if (formMode) return;
-        try { loadForm(raw.getText().toString(), null); hideKeyboard(); }
-        catch (Exception | LinkageError error) { showError(error); }
+        if (formMode || busy) return;
+        String text = raw.getText().toString();
+        work(() -> new JSONObject(Native.configJson(text)), model -> {
+            loadForm(text, model, null); hideKeyboard();
+        });
     }
     private void showRaw() {
-        if (!formMode) return;
+        if (!formMode || busy) return;
         try {
             int selection = Math.max(0, raw.getSelectionStart()), x = raw.getScrollX(), y = raw.getScrollY();
-            String next = Native.updateConfig(formBase, form.patch().toString());
-            if (!next.equals(raw.getText().toString())) raw.setText(next);
-            formMode = false; updateTabs(); hideKeyboard();
-            raw.post(() -> { raw.setSelection(Math.min(selection, raw.length())); raw.scrollTo(x, y); });
+            ConfigInput input = capture();
+            work(input::render, next -> {
+                if (!next.equals(raw.getText().toString())) raw.setText(next);
+                formMode = false; updateTabs(); hideKeyboard();
+                raw.post(() -> { raw.setSelection(Math.min(selection, raw.length())); raw.scrollTo(x, y); });
+            });
         } catch (Exception | LinkageError error) { showError(error); }
     }
-    private String text() throws Exception {
-        return formMode ? Native.updateConfig(formBase, form.patch().toString()) : raw.getText().toString();
+    private record ConfigInput(String base, String patch) {
+        String render() { return patch == null ? base : Native.updateConfig(base, patch); }
+    }
+    private ConfigInput capture() throws Exception {
+        return formMode ? new ConfigInput(formBase, form.patch().toString()) : new ConfigInput(raw.getText().toString(), null);
     }
     private void save() {
-        if (MikiVpnService.state != MikiVpnService.State.DISCONNECTED || importing) return;
+        if (MikiVpnService.state != MikiVpnService.State.DISCONNECTED || busy || initialText == null) return;
         try {
-            String text = text();
-            Native.prepare(text, Profile.keyPath(this));
-            Profile.save(this, text);
-            Toast.makeText(this, "Configuration saved", Toast.LENGTH_SHORT).show();
-            finish();
+            ConfigInput input = capture();
+            work(() -> {
+                String text = input.render();
+                Native.prepare(text, Profile.keyPath(getApplicationContext()));
+                Profile.save(getApplicationContext(), text);
+                return text;
+            }, text -> {
+                initialText = text;
+                Toast.makeText(this, "Configuration saved", Toast.LENGTH_SHORT).show();
+                finish();
+            });
         } catch (Exception | LinkageError error) { showError(error); }
     }
     // Android 13+ uses the native OnBackInvokedDispatcher registered above.
@@ -169,6 +210,8 @@ public final class ConfigEditorActivity extends Activity {
     @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public void onBackPressed() { requestClose(); }
     private void requestClose() {
+        if (busy) return;
+        if (initialText == null) { finish(); return; }
         boolean dirty = formMode ? !formBase.equals(initialText) || form.hasChanges() : !raw.getText().toString().equals(initialText);
         if (!dirty) { finish(); return; }
         new AlertDialog.Builder(this).setTitle("Discard unsaved changes?")
@@ -179,22 +222,16 @@ public final class ConfigEditorActivity extends Activity {
         if (request != IMPORT || result != RESULT_OK || data == null || data.getData() == null) return;
         android.net.Uri uri = data.getData();
         Runnable importDocument = () -> {
-            importing = true; refresh();
-            new Thread(() -> {
+            work(() -> {
                 try (InputStream input = getContentResolver().openInputStream(uri)) {
                     String text = Profile.read(input);
-                    Native.configJson(text);
-                    runOnUiThread(() -> {
-                        if (isDestroyed()) return;
-                        importing = false;
-                        raw.setText(text); formMode = false;
-                        updateTabs(); showForm(); refresh();
-                        Toast.makeText(this, "Imported · review and save to apply", Toast.LENGTH_SHORT).show();
-                    });
-                } catch (Exception | LinkageError error) {
-                    runOnUiThread(() -> { if (!isDestroyed()) { importing = false; refresh(); showError(error); } });
+                    return new Loaded(initialText, text, text, new JSONObject(Native.configJson(text)));
                 }
-            }, "miki-import").start();
+            }, loaded -> {
+                raw.setText(loaded.text); formMode = false;
+                updateTabs(); loadForm(loaded.base, loaded.model, null);
+                Toast.makeText(this, "Imported · review and save to apply", Toast.LENGTH_SHORT).show();
+            });
         };
         boolean dirty = formMode ? !formBase.equals(initialText) || form.hasChanges() : !raw.getText().toString().equals(initialText);
         if (dirty) new AlertDialog.Builder(this).setTitle("Replace unsaved changes?")
@@ -212,7 +249,7 @@ public final class ConfigEditorActivity extends Activity {
         }
     }
     private void refresh() {
-        boolean editable = !importing && MikiVpnService.state == MikiVpnService.State.DISCONNECTED;
+        boolean editable = !busy && initialText != null && MikiVpnService.state == MikiVpnService.State.DISCONNECTED;
         save.setEnabled(editable); importFile.setEnabled(editable);
         formTab.setEnabled(editable); rawTab.setEnabled(editable); raw.setEnabled(editable);
         if (form != null) enable(form, editable);

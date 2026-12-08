@@ -1,6 +1,6 @@
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::Path,
 };
 
@@ -21,6 +21,19 @@ pub fn load(path: &Path) -> Result<SecretKey> {
         .filter(|b| b.len() == 32)
         .context("identity must contain a 32-byte hex-encoded secret key")?;
     Ok(SecretKey::from_bytes(bytes.as_slice().try_into().unwrap()))
+}
+
+pub fn load_or_generate(path: &Path) -> Result<SecretKey> {
+    match load(path) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            generate(path)
+        }
+        result => result,
+    }
 }
 
 pub fn create_new_file(path: &Path) -> Result<File> {

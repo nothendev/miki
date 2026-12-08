@@ -7,6 +7,7 @@ pub mod packet;
 pub mod proxy;
 pub mod relay;
 pub mod routing;
+mod stats;
 pub mod transport;
 pub mod tunnel;
 pub mod wire;

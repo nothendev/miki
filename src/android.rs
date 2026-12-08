@@ -5,7 +5,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
     },
 };
@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use jni::{
     JNIEnv,
     objects::{GlobalRef, JClass, JObject, JString},
-    sys::{jint, jlong, jstring},
+    sys::{jboolean, jint, jlong, jstring},
 };
 use tokio::sync::watch;
 
@@ -22,7 +22,8 @@ use crate::{identity, mobile, transport, tunnel};
 
 struct Session {
     stop: watch::Sender<bool>,
-    network: watch::Sender<u64>,
+    network: watch::Sender<transport::NetworkState>,
+    stats: Arc<crate::stats::Stats>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<i64, Session>>> = OnceLock::new();
@@ -150,11 +151,15 @@ pub extern "system" fn Java_dev_miki_Native_createSession(mut env: JNIEnv, _: JC
     boundary(&mut env, |_| {
         let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let (stop, _) = watch::channel(false);
-        let (network, _) = watch::channel(0);
-        sessions()
-            .lock()
-            .unwrap()
-            .insert(id, Session { stop, network });
+        let (network, _) = watch::channel(transport::NetworkState { online: false });
+        sessions().lock().unwrap().insert(
+            id,
+            Session {
+                stop,
+                network,
+                stats: Arc::default(),
+            },
+        );
         Ok(id)
     })
 }
@@ -180,15 +185,37 @@ pub extern "system" fn Java_dev_miki_Native_releaseSession(mut env: JNIEnv, _: J
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_miki_Native_networkChanged(mut env: JNIEnv, _: JClass, id: jlong) {
+pub extern "system" fn Java_dev_miki_Native_networkChanged(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    online: jboolean,
+) {
     boundary(&mut env, |_| {
         if let Some(session) = sessions().lock().unwrap().get(&id) {
-            session
-                .network
-                .send_modify(|revision| *revision = revision.wrapping_add(1));
+            session.network.send_replace(transport::NetworkState {
+                online: online != 0,
+            });
         }
         Ok(())
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_miki_Native_stats(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jstring {
+    boundary(&mut env, |env| {
+        let snapshot = sessions()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|session| session.stats.snapshot())
+            .unwrap_or_default();
+        Ok(env.new_string(snapshot.to_string())?.into_raw())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -211,10 +238,14 @@ pub extern "system" fn Java_dev_miki_Native_run(
         );
         let key = identity::load(&config.secret_key_file)?;
         config.validate_identity(key.public())?;
-        let (mut stop, mut network) = {
+        let (mut stop, mut network, stats) = {
             let sessions = sessions().lock().unwrap();
             let session = sessions.get(&id).context("VPN session was released")?;
-            (session.stop.subscribe(), session.network.subscribe())
+            (
+                session.stop.subscribe(),
+                session.network.subscribe(),
+                session.stats.clone(),
+            )
         };
         if *stop.borrow() {
             return Ok(());
@@ -231,6 +262,7 @@ pub extern "system" fn Java_dev_miki_Native_run(
             };
             let result = async {
                 env.call_method(&service, "onNativeReady", "()V", &[])?;
+                let options = transport::RunOptions { network: Some(network.clone()), stats, ..Default::default() };
                 let network_changes = async {
                     while network.changed().await.is_ok() {
                         endpoint.network_change().await;
@@ -238,7 +270,7 @@ pub extern "system" fn Java_dev_miki_Native_run(
                     Ok(())
                 };
                 tokio::select! {
-                    result = tunnel::run(&mut device, &config, endpoint.clone()) => result,
+                    result = tunnel::run_with_options(&mut device, &config, endpoint.clone(), options) => result,
                     _ = stop.wait_for(|value| *value) => Ok(()),
                     result = network_changes => result,
                 }
